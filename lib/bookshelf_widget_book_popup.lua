@@ -252,6 +252,8 @@ function BookshelfWidget:_buildBookMenuHeader(book, override_width, pill_specs, 
     -- one-shot bb there (the card failed to build) is not ImageWidget's to
     -- free after a paint: the modal frees it as it closes.
     local owned_cover_bb
+    -- The book has no cover: the header is its text alone.
+    local no_cover = false
 
     if rich then
         -- The popup draws the cover the way the shelf does (SpineWidget:
@@ -271,12 +273,20 @@ function BookshelfWidget:_buildBookMenuHeader(book, override_width, pill_specs, 
                     suppress_favorite_badge = true,
                 }
             end)
-            if ok_card then thumb_widget = card end
+            -- A book with no cover gets no card (issue 601): the
+            -- placeholder repeats the title and author printed beside it,
+            -- and on a narrow screen it pushed the reading details onto a
+            -- second line. A patch's own placeholder (not is_fallback) stays.
+            if ok_card and card.is_fallback then
+                no_cover = true
+            elseif ok_card then
+                thumb_widget = card
+            end
         end
     end
 
     local thumb_bb, thumb_disposable
-    if not thumb_widget then
+    if not thumb_widget and not no_cover then
         if rich then fresh = Repo.buildBookMeta(book.filepath) or fresh end
         thumb_bb, thumb_disposable = _headerThumbBB(book.filepath, fresh, thumb_w)
         if rich and thumb_disposable then
@@ -330,7 +340,8 @@ function BookshelfWidget:_buildBookMenuHeader(book, override_width, pill_specs, 
     local bm_link, bm_reserve = nil, 0
     if bookmark_action then
         local n = bookmark_action.count
-        local bm_text = n == 1 and _("1 bookmark") or T(_("%1 bookmarks"), n)
+        local N_ = require("lib/bookshelf_plural").ngettext
+        local bm_text = T(N_("%1 bookmark", "%1 bookmarks", n), n)
         local bm_face, bm_bold = BFont:getFace("cfont", 16, { bold = true })
         -- The chevron is a real glyph (U+E841 mdi-chevron-right) from the
         -- symbols/nerdfont face -- NOT an ASCII ">" -- so it's its own widget:
@@ -597,7 +608,12 @@ function BookshelfWidget:_buildBookMenuHeader(book, override_width, pill_specs, 
         end
         fname = shown
     end
-    if rich then
+    -- A remote record's path is an address (mangadex://volume/<id>/book), not
+    -- where a file is: no file line for it.
+    local remote_path = type(book.filepath) == "string" and book.filepath:match("^%a[%w+.-]*://") ~= nil
+    if remote_path then
+        -- nothing
+    elseif rich then
         top_stack[#top_stack + 1] = _icon_row("\xEF\x80\x96", fname, true)  -- U+F016 file
     else
         top_stack[#top_stack + 1] = TextBoxWidget_:new{
@@ -875,6 +891,19 @@ function BookshelfWidget:_buildPillSpecs(book, collection_set, close_cb, filter)
     local function _show(cat)
         return (filter == nil) or (filter[cat] ~= false)
     end
+    -- A MangaDex book (lib/bookshelf_mangadex_ui): its tags open MangaDex's
+    -- list of the tag, and the top panel (the one caller passing a filter)
+    -- leaves off its series pill, which only repeats the title. Asked only
+    -- with MangaDex shelves turned on.
+    local MdxUI
+    do
+        local ok, Src = pcall(require, "lib/bookshelf_mangadex_source")
+        if ok and Src and Src.enabled and Src.enabled() then
+            MdxUI = require("lib/bookshelf_mangadex_ui")
+        end
+    end
+    local show_series = _show("series")
+        and not (filter ~= nil and MdxUI and MdxUI.hideSeriesPill(book))
     local ReadCollection = require("readcollection")
     local default_coll_name = ReadCollection.default_collection_name
     local function _wrap(drill_fn)
@@ -914,10 +943,15 @@ function BookshelfWidget:_buildPillSpecs(book, collection_set, close_cb, filter)
                 if AuthorName and AuthorName.formatted then
                     display_author = AuthorName.formatted(author_name, fmt)
                 end
+                -- A MangaDex book's author: MangaDex's list of their titles,
+                -- not the library's (which holds only what is downloaded).
+                local mdx_author = MdxUI and MdxUI.authorAction
+                    and MdxUI.authorAction({ widget = bw, after = close_cb }, book, author_name)
                 pill_specs[#pill_specs + 1] = {
                     cat    = "author",
                     label  = display_author,
                     on_tap = _wrap(function()
+                        if mdx_author and mdx_author() then return end
                         local group = Repo.findGroup("author", author_name)
                         if not group then
                             group = { kind = "author", series_name = author_name,
@@ -935,14 +969,11 @@ function BookshelfWidget:_buildPillSpecs(book, collection_set, close_cb, filter)
 
     -- 2. Series -- appends " #N" when book.series_num is set so the
     -- pill reads "[Southern Reach #2]" rather than the bare series
-    -- name. Tapping still drills into the series view; the number is
-    -- decoration on the pill itself.
-    if _show("series") and book.series_name and book.series_name ~= "" then
+    -- name ("Vol. 4" / "Ch. 153" for a MangaDex book). Tapping still
+    -- drills into the series view; the number is decoration on the pill.
+    if show_series and book.series_name and book.series_name ~= "" then
         local series_name  = book.series_name
-        local series_label = series_name
-        if book.series_num then
-            series_label = series_label .. " #" .. tostring(book.series_num)
-        end
+        local series_label = require("lib/bookshelf_series_badge").pillLabel(series_name, book)
         pill_specs[#pill_specs + 1] = {
             cat    = "series",
             label  = series_label,
@@ -1002,7 +1033,7 @@ function BookshelfWidget:_buildPillSpecs(book, collection_set, close_cb, filter)
         -- Only dedup against categories that are actually on screen: if
         -- series / collections are hidden, a genre that happens to match one
         -- isn't a visible duplicate, so let it show.
-        if _show("series") and book.series_name and book.series_name ~= "" then
+        if show_series and book.series_name and book.series_name ~= "" then
             _seen[book.series_name:lower()] = true
         end
         for _i, coll_name in ipairs(_show("collections") and coll_names or {}) do
@@ -1016,18 +1047,31 @@ function BookshelfWidget:_buildPillSpecs(book, collection_set, close_cb, filter)
             local key = (genre_name or ""):lower()
             if key ~= "" and not _seen[key] then
                 _seen[key] = true
+                local function librarySearch()
+                    local group = Repo.findGroup("genre", genre_name)
+                    if not group then
+                        group = { kind = "genre", series_name = genre_name,
+                                  books = { book }, latest = 0 }
+                    end
+                    _navResetAndClose()
+                    bw:_expandGenre(group, true)
+                end
+                -- A MangaDex book's tag (remote, or a download on any shelf):
+                -- the tap opens MangaDex's list of it, the hold offers that or
+                -- the library. A tag with no id known keeps the library.
+                local mdx_tap, mdx_hold
+                if MdxUI then
+                    mdx_tap, mdx_hold = MdxUI.tagActions({ widget = bw, after = close_cb,
+                        library = _wrap(librarySearch) }, book, genre_name)
+                end
                 pill_specs[#pill_specs + 1] = {
                     cat    = "genres",
                     label  = genre_name,
                     on_tap = _wrap(function()
-                        local group = Repo.findGroup("genre", genre_name)
-                        if not group then
-                            group = { kind = "genre", series_name = genre_name,
-                                      books = { book }, latest = 0 }
-                        end
-                        _navResetAndClose()
-                        bw:_expandGenre(group, true)
+                        if mdx_tap and mdx_tap() then return end
+                        librarySearch()
                     end),
+                    on_hold = mdx_hold,
                 }
             end
         end
@@ -1045,7 +1089,11 @@ function BookshelfWidget:_buildPillSpecs(book, collection_set, close_cb, filter)
             end
         end
     end
-    if _show("folder") and parent_dir and parent_dir ~= "" and parent_dir ~= home_dir then
+    -- Not for a remote record (mangadex://volume/<id>/1, an OPDS entry): its
+    -- path is an address, and its "folder" was a pill reading "1".
+    local remote_path = type(book.filepath) == "string" and book.filepath:match("^%a[%w+.-]*://") ~= nil
+    if _show("folder") and parent_dir and parent_dir ~= "" and parent_dir ~= home_dir
+            and not remote_path then
         local folder_label = parent_dir:match("([^/]+)$") or parent_dir
         pill_specs[#pill_specs + 1] = {
             cat    = "folder",
@@ -1134,6 +1182,7 @@ function BookshelfWidget:_buildPillGroup(pill_specs, available_w, max_rows, base
     local VerticalSpan_    = require("ui/widget/verticalspan")
     local InputContainer_  = require("ui/widget/container/inputcontainer")
     local GestureRange_    = require("ui/gesturerange")
+    local PillFit          = require("lib/bookshelf_pill_fit")
 
     max_rows = max_rows or 2
     -- align controls horizontal placement of the pill block (#99). Rows
@@ -1166,23 +1215,51 @@ function BookshelfWidget:_buildPillGroup(pill_specs, available_w, max_rows, base
     -- so it reads as an action rather than another tag.
     -- trailing (optional) is a glyph after the label, inside the pill (the
     -- Tags tab's edit mode puts a remove cross there).
-    local function _buildPill(label_text, on_tap_cb, extra_pad, on_hold_cb, link_style, trailing)
+    -- max_w (optional) caps the whole pill tighter than the row, for the one
+    -- pill the "+N" squeeze cuts short to sit beside it.
+    local function _buildPill(label_text, on_tap_cb, extra_pad, on_hold_cb, link_style, trailing, max_w)
         local trail_w, trail_gap
         if trailing then
             trail_w = TextWidget_:new{ text = trailing, face = pill_face, bold = pill_bold,
                 fgcolor = ink }
             trail_gap = Space.px(10)
         end
+        local label_max = pill_label_max
+        if max_w then
+            label_max = math.min(label_max,
+                max_w - 2 * (pill_pad_h + (extra_pad or 0)) - 2 * pill_border)
+        end
+        label_max = math.max(1, label_max
+            - (trail_w and (trail_w:getSize().w + trail_gap) or 0))
+        local function labelWidget(text)
+            return TextWidget_:new{
+                text = text,
+                face = pill_face,
+                bold = pill_bold,
+                fgcolor = ink,  -- nil: TextWidget's own black
+                max_width = label_max,
+            }
+        end
+        local label_up = TextSegments.upper(label_text or "")
+        local label_w = labelWidget(label_up)
+        -- A label too long for the pill: TextWidget's own cut takes a series'
+        -- "#N" with it, so cut the name instead and keep the number
+        -- (lib/bookshelf_pill_fit). Only a truncated label pays for this.
+        if label_w.isTruncated and label_w:isTruncated() then
+            local fitted = PillFit.fitLabel(label_up, label_max, function(t)
+                local probe = TextWidget_:new{ text = t, face = pill_face, bold = pill_bold }
+                local tw = probe:getSize().w
+                probe:free()
+                return tw
+            end)
+            if fitted ~= label_up then
+                label_w:free()
+                label_w = labelWidget(fitted)
+            end
+        end
         -- Upper-case label: centre its capitals, not its line box
         -- (lib/bookshelf_cap_centre), as the shelf chips do.
-        local label_w = require("lib/bookshelf_cap_centre").centre(TextWidget_:new{
-            text = TextSegments.upper(label_text or ""),
-            face = pill_face,
-            bold = pill_bold,
-            fgcolor = ink,  -- nil: TextWidget's own black
-            max_width = math.max(1, pill_label_max
-                - (trail_w and (trail_w:getSize().w + trail_gap) or 0)),
-        })
+        label_w = require("lib/bookshelf_cap_centre").centre(label_w)
         local content = label_w
         if trail_w then
             content = HorizontalGroup_:new{ align = "center",
@@ -1283,7 +1360,7 @@ function BookshelfWidget:_buildPillGroup(pill_specs, available_w, max_rows, base
     for _i, spec in ipairs(pill_specs) do
         local on_tap = spec.on_tap
         local pill, pw = _buildPill(spec.label, on_tap, nil, spec.on_hold, spec.link, spec.trailing)
-        pill_widgets[#pill_widgets + 1] = { widget = pill, w = pw }
+        pill_widgets[#pill_widgets + 1] = { widget = pill, w = pw, spec = spec }
     end
 
     -- Greedy width-bounded pack into rows; stop at max_rows and track
@@ -1320,20 +1397,28 @@ function BookshelfWidget:_buildPillGroup(pill_specs, available_w, max_rows, base
         local more_cb = on_overflow
         local more_extra = Screen:scaleBySize(8)
         local hidden = #pill_widgets - stopped_at + 1
-        local more_pill, more_w = _buildPill("+" .. hidden, more_cb, more_extra)
+        local more_pill, more_w
+        local function moreW(n)
+            if more_pill and more_pill.free then more_pill:free() end
+            more_pill, more_w = _buildPill("+" .. n, more_cb, more_extra)
+            return more_w
+        end
+        -- Make room for the "+N" by dropping trailing pills, but never leave
+        -- it alone: a first pill as wide as the row (a long series name) is
+        -- cut short to fit beside it (lib/bookshelf_pill_fit).
         local last_row = rows[#rows]
-        local last_w = 0
-        for j, p in ipairs(last_row) do
-            last_w = last_w + ((j == 1) and p.w or (pill_gap + p.w))
+        local widths = {}
+        for j, p in ipairs(last_row) do widths[j] = p.w end
+        local keep, first_max
+        keep, hidden, first_max = PillFit.planOverflowRow(widths, pill_gap, available_w, moreW, hidden)
+        while #last_row > keep do table.remove(last_row) end
+        if first_max and last_row[1] and last_row[1].spec then
+            local s = last_row[1].spec
+            if last_row[1].widget.free then last_row[1].widget:free() end
+            local pill, pw = _buildPill(s.label, s.on_tap, nil, s.on_hold, s.link, s.trailing, first_max)
+            last_row[1] = { widget = pill, w = pw, spec = s }
         end
-        while #last_row > 0
-                and (last_w + pill_gap + more_w) > available_w do
-            local dropped = table.remove(last_row)
-            hidden = hidden + 1
-            last_w = last_w - dropped.w
-            if #last_row > 0 then last_w = last_w - pill_gap end
-            more_pill, more_w = _buildPill("+" .. hidden, more_cb, more_extra)
-        end
+        moreW(hidden)
         last_row[#last_row + 1] = { widget = more_pill, w = more_w }
     end
 
@@ -1395,6 +1480,8 @@ function BookshelfWidget:_setBookReview(book, text)
     summary.note = (type(text) == "string" and text:match("%S")) and text or nil
     ds:saveSetting("summary", summary)
     ds:flush()
+    -- A parked reader of this book would write its old summary back.
+    require("lib/bookshelf_reader_park").adoptSummary(book.filepath)
 end
 
 -- _editBookReview(book, on_saved): the dialog that writes the reader's own
@@ -1436,6 +1523,8 @@ function BookshelfWidget:_setBookRating(book, new_rating, opts)
     summary.rating = new_rating  -- nil clears it
     ds:saveSetting("summary", summary)
     ds:flush()
+    -- A parked reader of this book would write its old summary back.
+    require("lib/bookshelf_reader_park").adoptSummary(book.filepath)
     -- Update the in-memory book record so the immediate rebuild reflects
     -- the new value without waiting for a fresh BIM read.
     book.rating = new_rating
@@ -1564,6 +1653,45 @@ function BookshelfWidget:_showFullDescription(book)
     return self:_showBookDetail(book)
 end
 
+-- _showFullQuote(book) -> true when it showed the highlight the top panel's
+-- %quote is showing, whole, with where it is and a way to it (issue 599: a
+-- quote too long for the panel had no way to be read). Whether or not the
+-- panel fitted it: which random highlight is on show must not decide what a
+-- tap opens. False with no highlight to show: the caller shows the book's
+-- details.
+function BookshelfWidget:_showFullQuote(book)
+    if not (book and book.filepath) then return false end
+    local ok, q = pcall(function() return require("lib/bookshelf_quotes").forBook(book.filepath) end)
+    if not (ok and type(q) == "table" and q.text and q.text ~= "") then return false end
+    local text = q.full or q.text
+    local where = {}
+    if q.chapter then where[#where + 1] = q.chapter end
+    local page = type(q.page_display) == "number" and q.page_display or nil
+    if page then where[#where + 1] = T(_("Page %1"), page) end
+    local parts = { "\xE2\x80\x9C" .. text .. "\xE2\x80\x9D" }
+    local by = q.title or ""
+    if q.author and q.author ~= "" then by = by ~= "" and (by .. ", " .. q.author) or q.author end
+    if by ~= "" then parts[#parts + 1] = by end
+    if #where > 0 then parts[#parts + 1] = table.concat(where, " \xC2\xB7 ") end
+    local TextViewer = require("ui/widget/textviewer")
+    local bw = self
+    local tv
+    tv = TextViewer:new{
+        title = _("Highlight"),
+        text = table.concat(parts, "\n\n"),
+        add_default_buttons = false,
+        buttons_table = { {
+            { text = _("View in book"), callback = function()
+                UIManager:close(tv)
+                require("lib/bookshelf_book_highlights").openAt(bw, book.filepath, q)
+            end },
+            { text = _("Close"), callback = function() UIManager:close(tv) end },
+        } },
+    }
+    UIManager:show(tv)
+    return true
+end
+
 -- _commitBookStatus(book, status) — write a reading status ("new" | "reading" |
 -- "abandoned" | "complete") to the book's DocSettings and bust the caches the
 -- shelf + menu read. Immediate (no staging); the Edit tab uses it directly.
@@ -1658,6 +1786,108 @@ end
 function BookshelfWidget._fmtPubDate(date)
     if not tostring(date or ""):match("^%d%d%d%d") then return date end
     return require("lib/bookshelf_pubdate_format").short(date)
+end
+
+-- _actionTileGrid{ tiles, width, font_size, arranging, make_cell } -> grid,
+-- rows: the book popup's action cards (the home screen's Action card look,
+-- an icon over a short label on a light grey card, in an even grid; "on"
+-- fills a card black). As many columns (5 at most) as leave every label two
+-- lines or fewer. make_cell(tile, frame, w, h) makes each card's tap cell;
+-- rows: each grid row's cells, for the keys. Shared by the Edit tab and a
+-- source's actions tab (_buildSourceActionsTab).
+function BookshelfWidget:_actionTileGrid(o)
+    local tiles, w, font_size, arranging = o.tiles or {}, o.width, o.font_size or 20, o.arranging
+    local VerticalSpan   = require("ui/widget/verticalspan")
+    local HorizontalSpan = require("ui/widget/horizontalspan")
+    local tile_border = PopupKit.BORDER
+    local gap = Space.px(12)
+    local icon_face  = BFont:getFace("symbols", font_size + 10)
+    local label_face = Font:getFace("cfont", math.max(10, font_size - 3))
+    local pad_v = Space.px(12)
+    local function innerW(c)
+        return math.floor((w - (c - 1) * gap) / c) - 2 * tile_border - 2 * Space.px(6)
+    end
+    -- A word joiner after each slash: "Favorite on/off" broke
+    -- after "on/" on a PW5; a card keeps such a word whole.
+    local function keepSlashWords(text) return (text:gsub("/", "/\xE2\x81\xA0")) end
+    local function textH(text, tw)
+        local tb = TextBoxWidget:new{ text = keepSlashWords(text), face = label_face, width = tw }
+        local h = tb:getSize().h
+        tb:free()
+        return h
+    end
+    local cols = 5
+    while cols > 2 do
+        local iw, two = innerW(cols), 2 * textH("Ag", innerW(cols))
+        local fits = true
+        for _i, a in ipairs(tiles) do
+            if textH(a.text, iw) > two then fits = false; break end
+        end
+        if fits then break end
+        cols = cols - 1
+    end
+    local tile_w = math.floor((w - (cols - 1) * gap) / cols)
+    local inner_w = innerW(cols)
+    -- Build the contents first: every tile in the grid takes the
+    -- tallest one's height, so the rows line up.
+    local built, content_h = {}, 0
+    for _i, a in ipairs(tiles) do
+        -- Arranging: every card plain (no "on" fill), hidden ones grey.
+        local on = a.on and not arranging
+        local fg = (arranging and a.hidden and Blitbuffer.COLOR_GRAY)
+            or (arranging and Blitbuffer.COLOR_BLACK)
+            -- Grey, not dark grey: that reads as black (STYLE.md).
+            or ((a.enabled == false) and Blitbuffer.COLOR_GRAY)
+            or (on and Blitbuffer.COLOR_WHITE) or Blitbuffer.COLOR_BLACK
+        local icon = TextWidget:new{ text = a.icon, face = icon_face, fgcolor = fg }
+        local label = TextBoxWidget:new{ text = keepSlashWords(a.text), face = label_face,
+            width = inner_w, alignment = "center", fgcolor = fg,
+            bgcolor = on and Blitbuffer.COLOR_BLACK or PopupKit.STRIP_BG }
+        local content = VerticalGroup:new{ align = "center",
+            CenterContainer:new{ dimen = Geom:new{ w = inner_w, h = icon:getSize().h }, icon },
+            VerticalSpan:new{ width = Space.px(4) },
+            label,
+        }
+        built[#built + 1] = content
+        content_h = math.max(content_h, content:getSize().h)
+    end
+    local tile_h = content_h + 2 * pad_v + 2 * tile_border
+    local grid = VerticalGroup:new{ align = "left" }
+    local rows = {}
+    local line, line_cells
+    for i, a in ipairs(tiles) do
+        if (i - 1) % cols == 0 then
+            if line then
+                grid[#grid + 1] = line
+                grid[#grid + 1] = VerticalSpan:new{ width = gap }
+                rows[#rows + 1] = line_cells
+            end
+            line, line_cells = HorizontalGroup:new{ align = "top" }, {}
+        else
+            line[#line + 1] = HorizontalSpan:new{ width = gap }
+        end
+        -- The kit's card: a hairline shadow (the light grey alone is
+        -- faint on e-ink with no border), shown pressed while its tap
+        -- acts. The picked card, while arranging, is outlined.
+        local frame = PopupKit.card{
+            padding_top = pad_v + tile_border,
+            on = a.on and not arranging,
+            width = tile_w, height = tile_h,
+            outline = arranging and arranging.sel == a.id,
+            CenterContainer:new{
+                dimen = Geom:new{ w = tile_w, h = built[i]:getSize().h },
+                built[i],
+            },
+        }
+        local cell = o.make_cell(a, frame, tile_w, tile_h)
+        line[#line + 1] = cell
+        line_cells[#line_cells + 1] = cell
+    end
+    if line then
+        grid[#grid + 1] = line
+        rows[#rows + 1] = line_cells
+    end
+    return grid, rows
 end
 
 function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
@@ -2556,107 +2786,23 @@ function BookshelfWidget:_buildBookEditTab(book, modal, avail_w, avail_h)
         local actions_from, actions_focus_from = #vg + 1, #focus_tables + 1
         vg[#vg + 1] = heading(_("Actions"))
         do
-            local w   = content_w - 2 * inset
-            local gap = Space.px(12)
-            local icon_face  = BFont:getFace("symbols", font_size + 10)
-            local label_face = Font:getFace("cfont", math.max(10, font_size - 3))
-            local pad_v = Space.px(12)
-            -- As many columns (5 at most) as leave every label two lines or
-            -- fewer: a small screen or a big zoom drops to 4, 3, then 2.
-            local function innerW(c)
-                return math.floor((w - (c - 1) * gap) / c) - 2 * tile_border - 2 * Space.px(6)
-            end
-            -- A word joiner after each slash: "Favorite on/off" broke
-            -- after "on/" on a PW5; a card keeps such a word whole.
-            local function keepSlashWords(text) return (text:gsub("/", "/\xE2\x81\xA0")) end
-            local function textH(text, tw)
-                local tb = TextBoxWidget:new{ text = keepSlashWords(text), face = label_face, width = tw }
-                local h = tb:getSize().h
-                tb:free()
-                return h
-            end
-            local cols = 5
-            while cols > 2 do
-                local iw, two = innerW(cols), 2 * textH("Ag", innerW(cols))
-                local fits = true
-                for _i, a in ipairs(tile_specs) do
-                    if textH(a.text, iw) > two then fits = false; break end
-                end
-                if fits then break end
-                cols = cols - 1
-            end
-            local tile_w = math.floor((w - (cols - 1) * gap) / cols)
-            local inner_w = innerW(cols)
-            -- Build the contents first: every tile in the grid takes the
-            -- tallest one's height, so the rows line up.
-            local built, content_h = {}, 0
-            for _i, a in ipairs(tile_specs) do
-                -- Arranging: every card plain (no "on" fill), hidden ones grey.
-                local on = a.on and not arranging
-                local fg = (arranging and a.hidden and Blitbuffer.COLOR_GRAY)
-                    or (arranging and Blitbuffer.COLOR_BLACK)
-                    -- Grey, not dark grey: that reads as black (STYLE.md).
-                    or ((a.enabled == false) and Blitbuffer.COLOR_GRAY)
-                    or (on and Blitbuffer.COLOR_WHITE) or Blitbuffer.COLOR_BLACK
-                local icon = TextWidget:new{ text = a.icon, face = icon_face, fgcolor = fg }
-                local label = TextBoxWidget:new{ text = keepSlashWords(a.text), face = label_face,
-                    width = inner_w, alignment = "center", fgcolor = fg,
-                    bgcolor = on and Blitbuffer.COLOR_BLACK or PopupKit.STRIP_BG }
-                local content = VerticalGroup:new{ align = "center",
-                    CenterContainer:new{ dimen = Geom:new{ w = inner_w, h = icon:getSize().h }, icon },
-                    VerticalSpan:new{ width = Space.px(4) },
-                    label,
-                }
-                built[#built + 1] = content
-                content_h = math.max(content_h, content:getSize().h)
-            end
-            local tile_h = content_h + 2 * pad_v + 2 * tile_border
-            local grid = VerticalGroup:new{ align = "left" }
-            local line, line_cells
-            for i, a in ipairs(tile_specs) do
-                if (i - 1) % cols == 0 then
-                    if line then
-                        grid[#grid + 1] = line
-                        grid[#grid + 1] = VerticalSpan:new{ width = gap }
-                        focus_tables[#focus_tables + 1] = focusRow({ line_cells })
+            local grid, rows = bw:_actionTileGrid{
+                tiles = tile_specs, width = content_w - 2 * inset, font_size = font_size,
+                arranging = arranging,
+                make_cell = function(a, frame, tile_w, tile_h)
+                    local id = a.id
+                    -- A choice drawn again to show it (picking a card to move,
+                    -- Favorite on and off) acts at once, no pressed look first
+                    -- (STYLE.md); an action that opens something is pressed.
+                    if arranging then
+                        return tapCell(frame, tile_w, tile_h, function() pick(id) end, true,
+                            function() pick(id) end, true)
                     end
-                    line, line_cells = HorizontalGroup:new{ align = "top" }, {}
-                else
-                    line[#line + 1] = HorizontalSpan:new{ width = gap }
-                end
-                -- The kit's card: a hairline shadow (the light grey alone is
-                -- faint on e-ink with no border), shown pressed while its tap
-                -- acts. The picked card, while arranging, is outlined.
-                local frame = PopupKit.card{
-                    padding_top = pad_v + tile_border,
-                    on = a.on and not arranging,
-                    width = tile_w, height = tile_h,
-                    outline = arranging and arranging.sel == a.id,
-                    CenterContainer:new{
-                        dimen = Geom:new{ w = tile_w,
-                                          h = built[i]:getSize().h },
-                        built[i],
-                    },
-                }
-                local id = a.id
-                local cell
-                -- A choice drawn again to show it (picking a card to move,
-                -- Favorite on and off) acts at once, no pressed look first
-                -- (STYLE.md); an action that opens something is pressed.
-                if arranging then
-                    cell = tapCell(frame, tile_w, tile_h, function() pick(id) end, true,
-                        function() pick(id) end, true)
-                else
-                    cell = tapCell(frame, tile_w, tile_h, a.callback, a.enabled,
+                    return tapCell(frame, tile_w, tile_h, a.callback, a.enabled,
                         function() startArranging(id) end, id == "favorite")
-                end
-                line[#line + 1] = cell
-                line_cells[#line_cells + 1] = cell
-            end
-            if line then
-                grid[#grid + 1] = line
-                focus_tables[#focus_tables + 1] = focusRow({ line_cells })
-            end
+                end,
+            }
+            for _i, r in ipairs(rows) do focus_tables[#focus_tables + 1] = focusRow({ r }) end
             vg[#vg + 1] = padded(grid, 0, 0)
         end
 
@@ -2865,11 +3011,13 @@ function BookshelfWidget:_buildReviewsHeader(tab, modal, avail_w, refreshReviews
     end
     if data and tonumber(data.ratings_count) and tonumber(data.ratings_count) > 0 then
         local n = tonumber(data.ratings_count)
-        addStat(n == 1 and _("1 rating") or string.format(_("%d ratings"), n))
+        local N_ = require("lib/bookshelf_plural").ngettext
+        addStat(string.format(N_("%d rating", "%d ratings", n), n))
     end
     if data and tonumber(data.reviews_count) and tonumber(data.reviews_count) > 0 then
         local n = tonumber(data.reviews_count)
-        addStat(n == 1 and _("1 review") or string.format(_("%d reviews"), n))
+        local N_ = require("lib/bookshelf_plural").ngettext
+        addStat(string.format(N_("%d review", "%d reviews", n), n))
     end
 
     -- Refresh chip: sized to the summary text's own line height so it reads as
@@ -3494,8 +3642,180 @@ end
 -- less often than the others. One tab body is mounted at a time, so the
 -- native scrollers never fight each other. Replaces the separate description
 -- / reviews modals and the standalone tags sheet.
--- opts.active = "edit" | "tags" | "reviews" picks the starting tab (default:
+-- opts.active = "edit" | "tags" | "reviews" | "source" picks the starting tab (default:
 -- description, else Edit); opts.on_close fires once on dismiss.
+-- _sourceDetail(book) -> a registered source's model for its remote record
+-- (Sources `detail`), or nil when it gives none. ctx.open opens a file the
+-- source downloads, as its info dialog's does.
+function BookshelfWidget:_sourceDetail(book)
+    local spec = self:_sourceRemote(book)
+    if not (spec and spec.detail) then return nil end
+    local ok, model = require("lib/bookshelf_sources").call(spec, "detail", book, {
+        widget = self,
+        open = function(path)
+            if type(path) == "string" and path ~= "" then self:_launchReader(path) end
+        end,
+    })
+    return ok and type(model) == "table" and model or nil
+end
+
+-- _sourceFileDetail(book) -> a registered source's actions for one of its
+-- books that is a file on the device (Sources `local_detail`: a MangaDex
+-- download), or nil. The first available source that answers.
+function BookshelfWidget:_sourceFileDetail(book)
+    if type(book) ~= "table" or type(book.filepath) ~= "string" then return nil end
+    local Sources = require("lib/bookshelf_sources")
+    for _i, id in ipairs(Sources.ids()) do
+        local spec = Sources.get(id)
+        if spec and spec.local_detail and Sources.isAvailable(id) then
+            local ok, model = Sources.call(spec, "local_detail", book, {
+                widget = self,
+                open = function(path)
+                    if type(path) == "string" and path ~= "" then self:_launchReader(path) end
+                end,
+            })
+            if ok and type(model) == "table" and type(model.actions) == "table" then return model end
+        end
+    end
+    return nil
+end
+
+-- _sourceDetailHtml(model) -> the Description tab's body for a source's
+-- record: its facts, then its description, as paragraphs.
+function BookshelfWidget._sourceDetailHtml(model)
+    local function esc(t)
+        return (tostring(t):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+    end
+    local out = {}
+    if type(model.facts) == "table" and #model.facts > 0 then
+        local f = {}
+        for _i, line in ipairs(model.facts) do f[#f + 1] = esc(line) end
+        out[#out + 1] = "<p>" .. table.concat(f, "<br/>") .. "</p>"
+    end
+    for para in tostring(model.description or ""):gmatch("[^\n]+") do
+        if para:match("%S") then out[#out + 1] = "<p>" .. esc(para) .. "</p>" end
+    end
+    return table.concat(out, "\n")
+end
+
+-- _buildSourceActionsTab(model, modal, avail_w, avail_h) -- a source's actions
+-- for its record (Sources `detail`), as the Edit tab's cards: the same grid
+-- (_actionTileGrid), under the same heading, scrolled the same way. A card
+-- closes the popup, then acts.
+function BookshelfWidget:_buildSourceActionsTab(model, modal, avail_w, avail_h)
+    local font_size = (modal and modal.font_size) or 20
+    local inset = (modal and modal._side_pad) or Space.px(28)
+    local bar_w = SnugScroll.widen(Screen:scaleBySize(3))
+    local pad_bottom = Space.px(20)
+    local function buildBody(content_w)
+        local vg = VerticalGroup:new{ align = "left" }
+        local focus_tables = {}
+        -- The book's reading status, as the Edit tab has it. The file's own
+        -- (KOReader's) once it is on the device; before that, finished or
+        -- not, which is all a record with no file can be.
+        local st = model.status
+        if st then
+            vg[#vg + 1] = self:_sectionHeadingBar(_("Reading status"), avail_w, font_size, inset)
+            local BookList = require("ui/widget/booklist")
+            local active = st.path and BookList.getBookStatus(st.path)
+                or (st.finished and "complete" or "new")
+            local local_only = st.path == nil
+            local seg, seg_focus = PopupKit.segmented{
+                items = {
+                    { label = _("Unopened"), key = "new" },
+                    { label = _("Reading"),  key = "reading",   enabled = not local_only },
+                    { label = _("On hold"),  key = "abandoned", enabled = not local_only },
+                    { label = _("Finished"), key = "complete" },
+                },
+                active = active,
+                face = Font:getFace("cfont", font_size), width = content_w - 2 * inset,
+                on_pick = function(key)
+                    if st.path then self:_commitBookStatus({ filepath = st.path }, key) end
+                    if st.on_pick then st.on_pick(key) end
+                    if modal and modal.dropHeader then modal:dropHeader() end
+                    if modal and modal.rebuildTab then modal:rebuildTab() end
+                    self:_rebuild(); UIManager:setDirty(self, "ui")
+                end,
+            }
+            focus_tables[#focus_tables + 1] = focusRow(seg_focus)
+            vg[#vg + 1] = FrameContainer:new{ bordersize = 0, margin = 0,
+                padding_left = inset, padding_right = inset, padding_top = 0, padding_bottom = 0, seg }
+        end
+        if #(model.actions or {}) == 0 then return vg, focus_tables end
+        vg[#vg + 1] = self:_sectionHeadingBar(_("Actions"), avail_w, font_size, inset)
+        local tiles = {}
+        for i, a in ipairs(model.actions or {}) do
+            tiles[i] = { id = a.id or tostring(i), icon = a.icon or "", text = a.text or "",
+                enabled = a.enabled, on = a.on, callback = a.callback }
+        end
+        local grid, rows = self:_actionTileGrid{
+            tiles = tiles, width = content_w - 2 * inset, font_size = font_size,
+            make_cell = function(a, frame, tile_w, tile_h)
+                return PopupKit.tapCell(frame, tile_w, tile_h, function()
+                    if modal then UIManager:close(modal) end
+                    if a.callback then a.callback() end
+                end, a.enabled)
+            end,
+        }
+        for _i, r in ipairs(rows) do focus_tables[#focus_tables + 1] = focusRow({ r }) end
+        vg[#vg + 1] = FrameContainer:new{ bordersize = 0, margin = 0,
+            padding_left = inset, padding_right = inset, padding_top = 0, padding_bottom = 0, grid }
+        return vg, focus_tables
+    end
+    local body, focus_tables = buildBody(avail_w)
+    if body:getSize().h + pad_bottom > avail_h then body, focus_tables = buildBody(avail_w - bar_w) end
+    local scroll = SnugScroll:new{
+        dimen = Geom:new{ w = avail_w, h = avail_h },
+        scroll_bar_width = bar_w,
+        show_parent = modal,
+        -- padding = 0 first: FrameContainer's default padding on the sides
+        -- made the full-width status row wider than the scroll, and the
+        -- scroll drew its horizontal bar, a black band over the footer.
+        FrameContainer:new{ bordersize = 0, margin = 0, padding = 0, padding_bottom = pad_bottom, body },
+    }
+    scroll.focus_tables = focus_tables
+    scroll.focus_scroll = scroll
+    return scroll
+end
+
+-- _showPillSheet(book, specs) -- every pill of a book with no detail popup
+-- of its own (a source's remote record: a MangaDex chapter or volume), each
+-- still doing what it does in the top panel, grouped as the popup's Tags tab
+-- groups them. The top panel's +N opens it; it opened the source's own info,
+-- which has no pills, and the tags there could not be tapped (maintainer).
+function BookshelfWidget:_showPillSheet(book, specs)
+    local heading = {
+        author = _("Authors"), series = _("Series"), collections = _("Collections"),
+        genres = _("Tags"), folder = _("Folder"),
+    }
+    local order, by = {}, {}
+    for _i, s in ipairs(specs or {}) do
+        local c = s.cat or "genres"
+        if not by[c] then by[c] = {}; order[#order + 1] = c end
+        by[c][#by[c] + 1] = s
+    end
+    local d
+    d = require("lib/bookshelf_page_dialog").show{
+        title = book.title or "",
+        page = function()
+            local blocks = {}
+            for _i, c in ipairs(order) do
+                blocks[#blocks + 1] = { type = "heading", text = heading[c] or c }
+                local items = {}
+                for _j, s in ipairs(by[c]) do
+                    items[#items + 1] = { text = s.label, callback = function()
+                        UIManager:close(d)
+                        if s.on_tap then s.on_tap() end
+                    end }
+                end
+                blocks[#blocks + 1] = { type = "chips", items = items }
+            end
+            return { blocks = blocks }
+        end,
+    }
+    return d
+end
+
 function BookshelfWidget:_showBookDetail(book, opts)
     opts = opts or {}
     if not book or not book.filepath then return end
@@ -3504,10 +3824,18 @@ function BookshelfWidget:_showBookDetail(book, opts)
     -- pseudo-path at worst (the Edit tab offers Delete). Long-press gets the
     -- same read-only viewer the tap path shows. Path-prefix match, so a
     -- hero-hydrated record with its flags stripped is caught too.
+    -- A source that describes its records (Sources `detail`) gets this popup
+    -- like any book: the header, Description and Tags, and its own actions in
+    -- place of the Edit tab; nothing that needs a file (reviews, highlights,
+    -- Cover). The rest keep their own viewer.
+    local remote
     if self:_isRemoteRecord(book) then
-        if self:_sourceRemote(book) then self:_showSourceInfo(book) return end
-        self:_showRemoteBookInfo(book)
-        return
+        remote = self:_sourceDetail(book)
+        if not remote then
+            if self:_sourceRemote(book) then self:_showSourceInfo(book) return end
+            self:_showRemoteBookInfo(book)
+            return
+        end
     end
     local ReadCollection = require("readcollection")
     local in_collections = ReadCollection.getCollectionsWithFile
@@ -3520,7 +3848,10 @@ function BookshelfWidget:_showBookDetail(book, opts)
     in_collections[ReadCollection.default_collection_name] = nil
     -- All categories (like the long-press menu); close_cb nil -- we close the
     -- popup explicitly so the drilldown tears the stack down before navigating.
-    local pill_specs = self:_buildPillSpecs(book, in_collections, nil, nil)
+    -- A source's record takes the top panel's filter: its series pill only
+    -- repeats the title (MangaDex), and it has no collections or folder.
+    local pill_specs = self:_buildPillSpecs(book, in_collections, nil, remote and {
+        author = true, series = true, collections = false, genres = true, folder = false } or nil)
 
     local modal  -- forward ref so a pill tap closes the popup before navigating
 
@@ -3539,7 +3870,7 @@ function BookshelfWidget:_showBookDetail(book, opts)
     local tags_editing = false
 
     local tabs = {}
-    local edit_idx, tags_idx, desc_idx, reviews_idx, cover_idx, highlights_idx
+    local edit_idx, tags_idx, desc_idx, reviews_idx, cover_idx, highlights_idx, source_idx
     -- Cover tab's cross-rebuild state (current page, cached candidate lists).
     -- An upvalue so pagination taps and "Search online" survive the tab's
     -- rebuildTab (which re-invokes the widget_builder). An apply tears the modal
@@ -3560,6 +3891,15 @@ function BookshelfWidget:_showBookDetail(book, opts)
             return self:_buildBookEditTab(book, show_parent, avail_w, avail_h)
         end,
     }
+    if remote then
+        edit_tab = {
+            id = "edit",
+            label = remote.actions_label or _("Actions"),
+            widget_builder = function(avail_w, avail_h, show_parent)
+                return self:_buildSourceActionsTab(remote, show_parent or modal, avail_w, avail_h)
+            end,
+        }
+    end
 
     -- Tags tab (appended LAST, after description + reviews): the pill set split
     -- into sections under the same black heading bars as the Edit tab (Author /
@@ -3709,6 +4049,28 @@ function BookshelfWidget:_showBookDetail(book, opts)
                 end
                 -- The strip stays put above the scrolling sections, as on
                 -- the other tabs.
+                -- A source's record: its own pills, by section, as they come
+                -- (its tags, not a file's metadata sources); nothing to edit,
+                -- no collections, no folder.
+                if remote then
+                    local vg = VerticalGroup:new{ align = "left" }
+                    for _s = 1, #TAG_SECTIONS do
+                        local sec = TAG_SECTIONS[_s]
+                        local specs = by_cat[sec.cat]
+                        if specs and #specs > 0 and sec.cat ~= "collections" and sec.cat ~= "folder" then
+                            vg[#vg + 1] = heading(sec.cat == "genres" and _("Tags") or sec.title)
+                            vg[#vg + 1] = pillsFrame(specs)
+                        end
+                    end
+                    local scroll = SnugScroll:new{
+                        dimen = Geom:new{ w = avail_w, h = math.max(1, avail_h) },
+                        scroll_bar_width = bar_w,
+                        show_parent = show_parent,
+                        vg,
+                    }
+                    scroll.focus_tables = focus_tables
+                    return scroll
+                end
                 local strip = editStrip()
                 local vg = VerticalGroup:new{ align = "left" }
                 for _s = 1, #TAG_SECTIONS do
@@ -4187,7 +4549,8 @@ function BookshelfWidget:_showBookDetail(book, opts)
     -- Embedded/Hardcover chip bar inside it) instead of a second top-level
     -- Hardcover tab -- making it obvious both are descriptions and keeping the
     -- tab strip short. The chosen source persists on close (on_source_close).
-    local desc_args = self:_descriptionArgs(book) or {}
+    local desc_args = remote and { html_body = self._sourceDetailHtml(remote) }
+        or self:_descriptionArgs(book) or {}
     if desc_args.tabs then
         desc_idx = #tabs + 1
         tabs[desc_idx] = {
@@ -4354,10 +4717,25 @@ function BookshelfWidget:_showBookDetail(book, opts)
     edit_idx = #tabs + 1
     tabs[edit_idx] = edit_tab
 
+    -- A source's own actions for one of its books on the device (a MangaDex
+    -- download), in a tab of their own beside Edit.
+    local file_source = not remote and self:_sourceFileDetail(book) or nil
+    if file_source then
+        source_idx = #tabs + 1
+        tabs[source_idx] = {
+            id = "source",
+            label = file_source.actions_label or _("Actions"),
+            widget_builder = function(avail_w, avail_h, show_parent)
+                return self:_buildSourceActionsTab(file_source, show_parent or modal, avail_w, avail_h)
+            end,
+        }
+    end
+
     -- Cover tab LAST: pick the book's cover from local sources / the device /
     -- an online search. Native, paginated grid. Being last keeps its own
     -- left/right swipe pagination out of the way of the tab-cycling swipe until
     -- you page off the end (see ReviewsModal:onSwipe).
+    if not remote then
     cover_idx = #tabs + 1
     tabs[cover_idx] = {
         id = "cover", label = _("Cover"),
@@ -4366,6 +4744,7 @@ function BookshelfWidget:_showBookDetail(book, opts)
                                            cover_tab_state, modal)
         end,
     }
+    end
 
     if #tabs == 0 then return end  -- no pills, no description, no reviews
 
@@ -4378,6 +4757,8 @@ function BookshelfWidget:_showBookDetail(book, opts)
         active_tab = tags_idx
     elseif opts.active == "reviews" and reviews_idx then
         active_tab = reviews_idx
+    elseif opts.active == "source" and source_idx then
+        active_tab = source_idx
     elseif opts.active == "cover" and cover_idx then
         active_tab = cover_idx
     elseif opts.active == "highlights" and highlights_idx then
@@ -4388,6 +4769,13 @@ function BookshelfWidget:_showBookDetail(book, opts)
         active_tab = edit_idx or 1
     end
 
+    -- (Not "a and nil or b", which is always b.)
+    local remote_open
+    if not remote then
+        remote_open = function() self:_openBook(book) end
+    elseif not remote.buttons then
+        remote_open = remote.open
+    end
     local args = {
         tabs       = tabs,
         bw         = self,
@@ -4428,7 +4816,13 @@ function BookshelfWidget:_showBookDetail(book, opts)
         end,
         -- "Open" footer button opens the book in the reader (the popup closes
         -- first via onClose). _openBook handles stale files + the Kobo path.
-        on_open    = function() self:_openBook(book) end,
+        -- A source's record: its own row of buttons (Download and open...)
+        -- takes the place of Open; one that gives none keeps Open, its way.
+        on_open    = remote_open,
+        open_text  = remote and remote.open_text or nil,
+        extra_buttons = remote and remote.buttons or nil,
+        -- Whose cover the header shows: a manga's opens from the right.
+        book       = book,
         -- Cover + metadata header in place of a title bar. Rebuilt fresh on each
         -- layout by the modal (cover bb is one-shot); no pills here (Tags tab),
         -- no bookmark button.

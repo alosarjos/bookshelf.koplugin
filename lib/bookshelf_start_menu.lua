@@ -1677,8 +1677,16 @@ function StartMenu:_close()
         -- underlying repaint + refresh; it still unregisters + fires CloseWidget.
         self.invisible = true
         UIManager:close(self)
+        -- Ghostbusters (Anti-ghosting): the wipe's own refresh is a quiet one.
+        if require("lib/bookshelf_anti_ghost").busting() and self._dirty_region then
+            require("lib/bookshelf_anti_ghost").dirty(nil, "ui", self._dirty_region, UIManager)
+        end
     else
-        UIManager:close(self, "ui", self._dirty_region)
+        -- Ghostbusters (Anti-ghosting): a flash of just where it was, the
+        -- colour one on a colour panel.
+        local Ghost = require("lib/bookshelf_anti_ghost")
+        local mode = Ghost.refresh("ui")
+        UIManager:close(self, mode, self._dirty_region, Ghost.dither(mode))
     end
 end
 

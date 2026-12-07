@@ -106,6 +106,71 @@ H.test("boxes flatten to a single drillable item with unchanged item indices", f
     H.eq(#flat[1].book.books,80); H.eq(Boxes.displayCount(items[1]),1)
 end)
 
+-- ── A paged source's books (issue 640) ──────────────────────────────────────
+-- A fetch-mode source (a library server's, MangaDex) stamps every record with its
+-- kind. Its books are boxed on the shelf itself (box_paged) and left in the
+-- source's order inside one of its folders, where every record carries the
+-- folder's series. Records come through Sources.fetch, as on a shelf.
+local Sources=require("lib/bookshelf_sources")
+local demo_records={}
+assert(Sources.register("demo640",{api=1,label=function() return "Demo" end,
+    available=function() return true end,remote_prefix="demo640://",
+    fetch=function() return demo_records,#demo_records end}))
+local function fetched(records)
+    demo_records=records
+    return assert(Sources.fetch("demo640",{kind="demo640"},nil,0,100))
+end
+local function dbook(n, series, remote)
+    local fp=remote and ("demo640://book/"..n) or ("/demo/"..n..".cbz")
+    return {filepath=fp,title="Book "..n,series_name=series,series_index=n}
+end
+local function dfolder(id, title)
+    return {is_folder=true,series=true,id=id,title=title}
+end
+
+H.test("a paged source's books are boxed at the top level", function()
+    local recs=fetched({dbook(1,"Harry Potter"),dbook(9),dbook(2,"Harry Potter"),dbook(3,"Harry Potter")})
+    H.eq(recs[1].source_kind,"demo640")
+    local out=Boxes.prepare(recs,nil,{box_paged=true})
+    H.eq(#out,2); assert(Boxes.isBox(out[1]),"the series was not boxed")
+    H.eq(#out[1].books,3); H.eq(out[1].series_name,"Harry Potter"); H.eq(out[2],recs[2])
+end)
+
+H.test("without box_paged a paged source's books keep the source's order", function()
+    -- A title's level, as MangaDex gives it: every record, on the device or
+    -- not, carries the title's series. Boxed, the level was one box of itself.
+    local recs=fetched({dbook(1,"T"),dbook(2,"T",true),dbook(3,"T",true),dbook(4,"T")})
+    local out=Boxes.prepare(recs)
+    H.eq(#out,4)
+    for i=1,4 do H.eq(out[i],recs[i]) end
+end)
+
+H.test("box_paged reaches the books of a folder that is not a series", function()
+    -- A source's Authors level: a folder carrying its books (issue 588).
+    local recs=fetched({{is_folder=true,id="jkr",title="J.K. Rowling",
+        books={dbook(1,"Harry Potter"),dbook(2,"Harry Potter"),dbook(9)}}})
+    H.eq(#Boxes.prepare(recs,nil,{box_paged=true})[1]._series_display_books,2)
+    H.eq(#Boxes.prepare(recs)[1]._series_display_books,3)
+end)
+
+H.test("same-named series folders without books stay two folders", function()
+    -- Two titles both called "Oneshot", not probed yet. Boxed together, the
+    -- box opened the first one only and the second could not be reached.
+    local recs=fetched({dfolder("a","Oneshot"),dfolder("b","Oneshot")})
+    H.eq(recs[1].series_name,"Oneshot"); assert(recs[1].source_nav)
+    local out=Boxes.prepare(recs,nil,{box_paged=true})
+    H.eq(#out,2); H.eq(out[1],recs[1]); H.eq(out[2],recs[2])
+end)
+
+H.test("a series folder stays out of the box of its series' loose books", function()
+    local recs=fetched({dfolder("s","Saga"),dbook(1,"Saga"),dbook(2,"Saga")})
+    local out=Boxes.prepare(recs,nil,{box_paged=true})
+    H.eq(#out,2); H.eq(out[1],recs[1])
+    assert(Boxes.isBox(out[2]),"the loose books were not boxed"); H.eq(#out[2].books,2)
+    for _,m in ipairs(out[2].books) do assert(not m.source_nav,"the folder went into the box") end
+end)
+Sources.unregister("demo640")
+
 -- ── The slipcase: geometry, widget, row ───────────────────────────────────
 -- Stubs for what the box reaches for. The spine layout is the real one (pure
 -- maths); the spine shelf answers only the four things a box asks of it, and
@@ -161,7 +226,7 @@ package.loaded["lib/bookshelf_spine_shelf"]={
     textHeight=function(size) return math.floor(size*1.5) end,
     cachedProgress=function() return nil end,
     bookLook=function() return {r=90,g=120,b=80,aspect=1.5} end,
-    shownLook=function() return {r=90,g=120,b=80,aspect=1.5} end,
+    shownLook=function() return {r=90,g=120,b=80,aspect=1.5} end, shownTitle=function(t) return t end, seriesNamedAround=function() return false end,
     boardColor=function() return "board" end,
     _SpineBookSlot=Slot,
 }
@@ -487,6 +552,75 @@ H.test("a slipcase is as wide as its books, up to a face-out cover", function()
     H.eq(Boxes.geometry(Boxes.box(members(2,huge),huge),BASE,SLIP).w,BASE.w,"a long name widened it past a cover")
 end)
 
+H.test("a slipcase measures its series name once, not on every build", function()
+    if not Boxes.SLIPCASE_NAME_FIT then return end
+    local made=0
+    local init=Text.init
+    Text.init=function(self) made=made+1; return init(self) end
+    local name="Measured Once Elsewhere"
+    local first=Boxes.geometry(Boxes.box(members(2,name),name),BASE,SLIP)
+    assert(made>0, "the name was never measured")
+    made=0
+    local again=Boxes.geometry(Boxes.box(members(3,name),name),BASE,SLIP)
+    H.eq(made,0,"the same name at the same size was measured again")
+    H.eq(again.name_lines[1],first.name_lines[1]); H.eq(again.w,first.w)
+    -- Another UI font is another measurement.
+    local Fonts=package.loaded["lib/bookshelf_fonts"]
+    local face=Fonts.getUIFontFace
+    Fonts.getUIFontFace=function() return "otherfont" end
+    Boxes.geometry(Boxes.box(members(2,name),name),BASE,SLIP)
+    Fonts.getUIFontFace=face
+    Text.init=init
+    assert(made>0, "a changed UI font kept the old font's widths")
+end)
+
+H.test("a long series name finds its best break without measuring every one", function()
+    if not Boxes.SLIPCASE_NAME_FIT then return end
+    local made=0
+    local init=Text.init
+    Text.init=function(self) made=made+1; return init(self) end
+    -- Words of uneven length, so the best break is not the middle word.
+    local words={"A","Tale","Of","Extraordinarily","Long","Names","Told","In","Nine"}
+    local name=table.concat(words," ")
+    local g=Boxes.geometry(Boxes.box(members(2,name),name),BASE,SLIP)
+    Text.init=init
+    -- The best break by exhaustive search: the shorter longer line, the
+    -- earlier break on a tie.
+    local best,best_w
+    for k=1,#words-1 do
+        local a=table.concat(words," ",1,k)
+        local b=table.concat(words," ",k+1)
+        local lw=math.max(#a,#b)
+        if not best_w or lw<best_w then best,best_w={a,b},lw end
+    end
+    assert(g.name_lines, "a long name did not wrap")
+    H.eq(g.name_lines[1],best[1]); H.eq(g.name_lines[2],best[2])
+    assert(made<=1+2*3, "measured "..made.." widths for one name; every break is "..(1+2*(#words-1)))
+    -- The same break as trying every one, over names of every shape.
+    local seed,wrapped=12345,0
+    local function rnd(n) seed=(seed*1103515245+12345)%2147483648; return seed%n+1 end
+    for case=1,300 do
+        local ws={}
+        for i=1,rnd(9)+1 do ws[i]=("x"):rep(rnd(14)) end
+        ws[1]="n"..case..ws[1]
+        local nm=table.concat(ws," ")
+        local exp,exp_w
+        for k=1,#ws-1 do
+            local a=table.concat(ws," ",1,k)
+            local b=table.concat(ws," ",k+1)
+            local lw=math.max(#a,#b)
+            if not exp_w or lw<exp_w then exp,exp_w={a,b},lw end
+        end
+        local got=Boxes.geometry(Boxes.box(members(2,nm),nm),BASE,SLIP)
+        if got.name_lines then
+            wrapped=wrapped+1
+            H.eq(got.name_lines[1],exp[1],"case "..case.." ("..nm..")")
+            H.eq(got.name_lines[2],exp[2],"case "..case.." ("..nm..")")
+        end
+    end
+    assert(wrapped>250, "too few of the names wrapped to test the break: "..wrapped)
+end)
+
 H.test("a slipcase of more than eight is filled with eight; its label says how many", function()
     for k in pairs(finished) do finished[k]=nil end
     local box=Boxes.box(members(20,"Saga"),"Saga")
@@ -571,7 +705,7 @@ end)
 
 -- nativePlan(faces) -> plan(items, opts): SpineShelf.plan compiled over a
 -- stub shelf. Every book faces out unless faces is false.
-local function nativePlan(faces)
+local function nativePlan(faces, hooks)
     local SL=require("lib/bookshelf_spine_layout")
     local shelf={_flattenItems=native_flatten,VIEW_SIN=.2,FACE_GAP_DP=8,
         faceOutSpec=function() return {all=true} end,recentSet=function() end,
@@ -580,6 +714,10 @@ local function nativePlan(faces)
         markSeriesHeads=function() end,thicknessPages=function() return 300 end,textThicken=function() return 1 end,
         -- Every book faces out (faceOutSpec above), as SpineShelf.facesOut answers it.
         facesOut=function(_spec,_f,src) return src.filepath ~= nil and faces ~= false end,
+        liesFlat=function() return false end,
+        -- The real "2 - Title" rule (pure string work).
+        seriesPrefix=compile("return function(label, series_num)\n"..assert(shelf_source:match(
+            "function SpineShelf%.seriesPrefix%(label, series_num%)\n(.-)\nend")).."\nend",{})(),
         -- SpineShelf.faceOutCover, as plan() sizes a face-out's cover.
         faceOutCover=function(row_h,aspect,ha)
             local Scr=package.loaded.device.screen
@@ -590,8 +728,9 @@ local function nativePlan(faces)
         end,
         bookShape=function(look,pages) return look.aspect,look,pages end,
         bookLook=function() return {r=90,g=120,b=80,aspect=1.5} end,
-    shownLook=function() return {r=90,g=120,b=80,aspect=1.5} end,
+    shownLook=function() return {r=90,g=120,b=80,aspect=1.5} end, shownTitle=function(t) return t end, seriesNamedAround=function() return false end,
     }
+    for k,v in pairs(hooks or {}) do shelf[k]=v end
     local plan_body=assert(shelf_source:match("function SpineShelf%.plan%(items, opts%)\n(.-)\nend"))
     local pe={SpineShelf=shelf,SpineLayout=SL,Screen=package.loaded.device.screen,
         BookBinding=require("lib/bookshelf_book_binding"),
@@ -642,12 +781,28 @@ H.test("the native planner paginates boxes as single slots and resumes inside co
     H.eq(next_page.entries[1].book,groups[1]._series_display_books[seen+1])
 end)
 
+H.test("the plan reads a box's members' stored facts in its one prefetch", function()
+    local asked={}
+    local plan=nativePlan(nil,{prefetchFacts=function(fps)
+        for _,fp in ipairs(fps) do asked[fp]=true end
+    end})
+    local list={}
+    for i=1,4 do list[#list+1]={series_name="Saga "..i,books=members(3,"Saga "..i,"/p"..i)} end
+    local items=Boxes.prepare(list)
+    plan(items,{row_h=240,content_w=550,n_rows=2,gap=10,balance=false})
+    for _,box in ipairs(items) do
+        for _,m in ipairs(box.books) do
+            assert(asked[m.filepath], "a member's facts were left to one query each: "..m.filepath)
+        end
+    end
+end)
+
 H.test("native row construction routes taps and projected shadows through the series widget", function()
     local box=Boxes.box(members(3,"Saga"),"Saga")
     local shape=Boxes.geometry(box,{w=160,face_h=240,depth=8,h=248},{content_w=800})
     local entry={book=box,item=box,w=shape.w,h=shape.h,series_box=shape,face_out=true}
     local columns
-    local shelf={bookLook=function() return {r=90,g=120,b=80} end, shownLook=function() return {r=90,g=120,b=80} end,
+    local shelf={bookLook=function() return {r=90,g=120,b=80} end, shownLook=function() return {r=90,g=120,b=80} end, shownTitle=function(t) return t end, seriesNamedAround=function() return false end,
         plankUnit=function() return 10 end,plankFace=function() return 20 end,
         plankInset=function() return 5 end,plankSurface=function() return 10 end,
         plankDesignWidget=function() end,endMargin=function() return 10 end,
@@ -710,7 +865,7 @@ end)
 H.test("a box inside an author's run sits under the author's label; a box of its own gets none (620)", function()
     local box=Boxes.box(members(3,"Saga"),"Saga")
     local shape=Boxes.geometry(box,{w=160,face_h=240,depth=8,h=248},{content_w=800})
-    local shelf={bookLook=function() return {r=90,g=120,b=80} end, shownLook=function() return {r=90,g=120,b=80} end,
+    local shelf={bookLook=function() return {r=90,g=120,b=80} end, shownLook=function() return {r=90,g=120,b=80} end, shownTitle=function(t) return t end, seriesNamedAround=function() return false end,
         plankUnit=function() return 10 end,plankFace=function() return 20 end,
         plankInset=function() return 5 end,plankSurface=function() return 10 end,
         plankDesignWidget=function() end,endMargin=function() return 10 end,
@@ -837,6 +992,127 @@ H.test("a count a paint left on a book's record does not size its box", function
     for _,m in ipairs(painted) do m.page_count=900; m._page_src="paint" end
     H.eq(Boxes.geometry(Boxes.box(painted,"Saga"),BASE,{content_w=2000}).w,base,
         "a box made after its books were painted sized from the paint's counts")
+end)
+
+-- A source's series whose count is not known yet (MangaDex, before a long
+-- title is opened) prints no count rather than a wrong one.
+H.test("a box whose count is unknown prints none", function()
+    local HAIR = "\xE2\x80\x8A"
+    H.eq(BoxWidget.countText({ source_series = true, book_count = 7, finished_count = 2, books = {} }),
+        "2" .. HAIR .. "/" .. HAIR .. "7")
+    H.eq(BoxWidget.countText({ source_series = true, count_unknown = true, finished_count = 0,
+        books = { {}, {} } }), "")
+end)
+
+-- Issue 639: a box whose books are all read fades as a finished book does,
+-- on the spine shelves' Fade finished books switch (no setting of its own).
+-- Read means what the printed count says: n / n.
+local function readAll(box, n)
+    for k in pairs(finished) do finished[k]=nil end
+    for i=1,(n or #box.books) do finished[box.books[i].filepath]=true end
+end
+local function fadeSwitch(covers, spines)
+    settings.finished_fade_enabled, settings.finished_fade_spines = covers, spines
+end
+
+H.test("a box fades when every book in it is read, on Fade finished books for spine shelves (639)", function()
+    local box=Boxes.box(members(3,"Fade"),"Fade")
+    local g=Boxes.geometry(box,BASE,SLIP)
+    local function faded() return BoxWidget:new{entry={book=box,series_box=g},width=g.w,height=300}._faded end
+    readAll(box)
+    fadeSwitch(nil,nil)
+    H.eq(faded(),false,"faded with the switch never touched (off by default)")
+    fadeSwitch(true,nil)
+    H.eq(faded(),true,"an untouched spine switch follows the covers one")
+    fadeSwitch(true,false)
+    H.eq(faded(),false,"faded with the spine switch off")
+    fadeSwitch(nil,true)
+    H.eq(faded(),true,"the spine switch alone fades it")
+    local w=BoxWidget:new{entry={book=box,series_box=g},width=g.w,height=300}
+    H.eq(w.count.text,"3\xE2\x80\x8A/\xE2\x80\x8A3","the count is the one the fade read")
+    readAll(box,2)
+    H.eq(faded(),false,"faded with a book unread")
+    -- A source's series with no count printed never fades, read or not.
+    readAll(box)
+    box.source_series, box.count_unknown = true, true
+    w=BoxWidget:new{entry={book=box,series_box=g},width=g.w,height=300}
+    H.eq(w._faded,false,"a series with no count printed faded")
+    H.eq(w.count.text,"")
+    box.source_series, box.count_unknown = nil, nil
+    -- A source's own counts, as printed.
+    H.eq(BoxWidget.allRead({source_series=true,book_count=7,finished_count=7,books={}}),true)
+    H.eq(BoxWidget.allRead({source_series=true,book_count=7,finished_count=6,books={}}),false)
+    H.eq(BoxWidget.allRead({source_series=true,count_unknown=true,book_count=2,finished_count=2,books={}}),false)
+    -- Nothing in it is nothing read.
+    H.eq(BoxWidget.allRead({books={}}),false,"an empty box counts as read")
+    fadeSwitch(nil,nil); readAll(box,0)
+end)
+
+H.test("a faded box copies what is behind it before it paints and mixes it back after (639)", function()
+    local SeeThrough=require("lib/bookshelf_see_through")
+    local take,put=SeeThrough.take,SeeThrough.put
+    local had_cp=package.loaded["lib/bookshelf_cover_progress"]
+    local had_dl=package.loaded["lib/bookshelf_downloaded_mark"]
+    -- The real one loads KOReader's UI; the box asks it only for the strength.
+    package.loaded["lib/bookshelf_cover_progress"]=had_cp or {FADE_STRENGTH=0.6}
+    -- The downloaded tick, so its place in the order shows.
+    package.loaded["lib/bookshelf_downloaded_mark"]={wanted=function() return true end}
+    W.downloadedTickWidget=function()
+        local t={}
+        function t:paintTo(bb,x,y) bb:paintRect(x,y,1,1,"tick") end
+        return t
+    end
+    local calls
+    SeeThrough.take=function(bb,x,y,w,h)
+        calls[#calls+1]={op="take",at=#bb.rects,x=x,y=y,w=w,h=h}
+        return {keep=true}
+    end
+    SeeThrough.put=function(keep,bb,strength)
+        calls[#calls+1]={op="put",at=#bb.rects,keep=keep,strength=strength}
+        return true
+    end
+    local ok,err=pcall(function()
+        fadeSwitch(nil,true)
+        for _,style in ipairs({
+            {name="Cover",opts={content_w=2000}},
+            {name="Plain",opts={content_w=2000,series_box_plain=true}},
+            {name="Spines",opts={series_box_style="spines",content_w=900}},
+        }) do
+            local box=Boxes.box(members(4,"Fade"),"Fade")
+            local g=Boxes.geometry(box,BASE,style.opts)
+            readAll(box)
+            local w=BoxWidget:new{entry={book=box,series_box=g},width=g.w,height=320}
+            H.eq(w._faded,true,style.name)
+            calls={}; painted_slots={}
+            local bb=surface(20,10,g.w,320)
+            w:paintTo(bb,20,10)
+            H.eq(#calls,2,style.name..": one copy and one mix")
+            local c,m=calls[1],calls[2]
+            H.eq(c.op,"take",style.name); H.eq(m.op,"put",style.name)
+            H.eq(c.at,0,style.name..": copied after the box began painting")
+            H.eq(c.x,20,style.name); H.eq(c.y,10+320-g.h,style.name)
+            H.eq(c.w,g.w,style.name); H.eq(c.h,g.h,style.name)
+            assert(m.at>0,style.name..": mixed back before the box painted")
+            H.eq(m.keep.keep,true,style.name..": mixed back something it did not copy")
+            H.eq(m.strength,0.6,style.name)
+            H.eq(m.at,#bb.rects-1,style.name..": the box painted after the mix")
+            H.eq(bb.rects[#bb.rects].what,"tick",style.name..": the tick is not last, over the fade")
+            -- One book unread: solid, nothing copied.
+            readAll(box,3)
+            w=BoxWidget:new{entry={book=box,series_box=g},width=g.w,height=320}
+            H.eq(w._faded,false,style.name)
+            calls={}; painted_slots={}
+            w:paintTo(surface(20,10,g.w,320),20,10)
+            H.eq(#calls,0,style.name..": a box with a book unread was faded")
+        end
+    end)
+    SeeThrough.take,SeeThrough.put=take,put
+    package.loaded["lib/bookshelf_cover_progress"]=had_cp
+    package.loaded["lib/bookshelf_downloaded_mark"]=had_dl
+    W.downloadedTickWidget=nil
+    fadeSwitch(nil,nil)
+    for k in pairs(finished) do finished[k]=nil end
+    assert(ok,err)
 end)
 
 H.finish()

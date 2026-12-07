@@ -2,7 +2,7 @@
 
 Bookshelf shelves normally show books from the device's own library. A **shelf source** lets another plugin put its own books on a shelf instead: a server's catalogue, a store's library, anything that is not files Bookshelf walks. The reader adds a shelf, picks your source under **Source / grouping**, and from then on it behaves like any other shelf: it can be renamed, moved, hidden, and (for most sources) sorted and filtered.
 
-Bookshelf's own Kindle library and Kobo library shelves are built this way, through the same interface described here (`lib/bookshelf_builtin_sources.lua`), so it is used every day and not just offered.
+Bookshelf's own Kindle library, Kobo library and MangaDex shelves are built this way, through the same interface described here (`lib/bookshelf_builtin_sources.lua`), so it is used every day and not just offered.
 
 This is **version 1** of the interface. The reference that code is checked against is the comment at the top of `lib/bookshelf_sources.lua`; this guide is the friendlier walk through it.
 
@@ -96,6 +96,7 @@ A record is a plain Lua table with the same fields a book on the device has. The
 | `rating` | 1 to 5, or nil. |
 | `last_opened`, `last_read_time`, `added_time` | Unix times, for the sorts. |
 | `format` | Upper case, e.g. `"EPUB"`, `"CBZ"`. The Format filter compares it literally. |
+| `pose_key` | Optional. A key that stays the same when `filepath` changes (a book under your `remote_prefix` that becomes a file once downloaded). A look the reader sets by hand in Arrange (face out, spine out, lay flat) is kept under it, so it survives the download. Without it, the look is kept under `filepath`. |
 
 Bookshelf adds `source_kind = "<your id>"` to every record it gets from you, so it can find its way back. Anything else you put on a record is left alone and comes back to your hooks, so carry your own ids there.
 
@@ -114,6 +115,10 @@ A folder can carry its own badge numbers, since there are no files for Bookshelf
 | `finished_total` | The total to show it against, if not `book_count`. |
 
 They follow the reader's own badge settings, exactly as a local folder's do: no badge unless folder badges are on, and the finished count only with the "finished of total" format. For a Komga series, `book_count = 12, finished_count = 12 - unread` gives "8/12".
+
+A folder with `series = true` is a series (a manga, a comic run, a Komga series). It behaves as any folder does, and on a shelf with series boxes switched on, one that carries `books` (its member records, see [Spines](#spines-fetch-mode)) stands as a box set of them, the way Bookshelf's own series do. Tapping the box drills in, exactly as tapping the folder does, so `fetch` is asked for the level as usual.
+
+Long-press on a folder calls `folder_info(record, ctx)` if you give it, for your own details dialog (a series' description, its downloads). Without it, a long-press on a folder does nothing.
 
 Tapping it drills in. Bookshelf asks `open_folder(record)` for a **drill entry**, or uses the record's own `drill` field if you don't give the hook:
 
@@ -217,6 +222,8 @@ Each record stands as a spine, coloured from its cover: set `cover_image_path` f
 
 A folder record (`is_folder`) stands face-out as its folder tile, the same tile covers view draws, and a tap drills in. Give it `books`, a list of its member records, and it stands instead as a run of their spines labelled with the folder's `title`, the way Bookshelf's own Series and Authors shelves stand their groups: a Series level then reads as runs of series, not a wall of tiles. Member records are ordinary book records (Bookshelf stamps them with your `source_kind` as it does top-level ones). Bookshelf keeps the level until you call `sourceChanged`, the reader refreshes or edits the shelf, or a book is closed, so the whole-level fetch is not repeated as the reader turns pages.
 
+With series boxes on, loose books on your shelf's top level that share a `series_name` are boxed together, as Bookshelf's own are; inside one of your folders they stay in your order.
+
 Without `spines = true`, a fetch-mode shelf has no Spines view, as before.
 
 When the reader swipes down on your shelf, Bookshelf calls `refresh(source, drill, done)` for the level on screen. Fetch what is new, then call `done()` and the shelf redraws. Without a `refresh` hook, a swipe down does Bookshelf's usual library refresh and redraw.
@@ -229,6 +236,8 @@ When the reader swipes down on your shelf, Bookshelf calls `refresh(source, dril
 | `sort_default` | list | `{ { key = "title", reverse = false } }`, the sort a new shelf starts with. |
 | `new_shelf(draft)` | both | Adjust a new shelf's defaults (a starting filter, say). |
 | `editor_rows(draft)` | fetch | Your own shelf-editor buttons in place of "Server order". See [Editor rows](#editor-rows-fetch-mode). |
+| `folder_info(record, ctx)` | fetch | Long-press on a folder record (or its box set). See [Folders](#folders-fetch-mode). |
+| `empty(source, drill)` | fetch | Return `title, hint` for a level with nothing on it (offline, signed out, nothing yet), shown in place of the generic "No books". Add a third value `{ loading = true }` while the level is still on its way: it is drawn as a quiet line on the page instead of the empty-shelf card. |
 | `spines` | fetch | `true` to offer the Spines view for your shelves. See [Spines](#spines-fetch-mode). |
 | `library` | list | `true` to count your books as part of the library for search, the finished-books tallies and the Random book module's All books, once the reader has a shelf of your source. Off unless you set it. |
 | `cover(record)` | both | Return `bb, w, h`, a fresh blitbuffer for a record with no cover file. Called for the visible page only. The grid frees it after painting, so return a new one each call. |

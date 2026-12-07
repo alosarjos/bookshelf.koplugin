@@ -29,7 +29,9 @@ t.test("a page refreshes its own box opening and closing, not the whole screen",
     local show = assert(lm:match("\nfunction LibraryModal:onShow%(%)\n(.-)\nend\n"))
     assert(show:find('UIManager:setDirty(self, "ui", Geom:new(self._shown_rect))', 1, true))
     local close = assert(lm:match("\nfunction LibraryModal:onCloseWidget%(%)\n(.-)\nend\n"))
-    assert(close:find('UIManager:setDirty("all", "ui", Geom:new(self._shown_rect))', 1, true))
+    -- quiet ("ui") unless Anti-ghosting is Ghostbusters
+    assert(close:find('local Ghost = require("lib/bookshelf_anti_ghost")', 1, true))
+    assert(close:find('Ghost.dirty("all", "ui", Geom:new(self._shown_rect), UIManager)', 1, true))
     assert(not lm:find("scrimUnder", 1, true), "the fade is back")
 end)
 

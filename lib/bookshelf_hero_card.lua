@@ -398,11 +398,38 @@ local function buildText(text, region, width, max_height)
     }
 end
 
+-- titleCapH(title_lh, cover_h, top_used, reserve) -> the most height the
+-- title may take: two lines, three in a tall panel (a cover at least
+-- TALL_LINES title lines high), and never more than the room left
+-- above the author and metadata lines, nor less than one line. A very long
+-- title (four lines: Chronicles of an Aristocrat Reborn in Another World...)
+-- otherwise pushed the description and every pill out of the panel.
+local function titleCapH(title_lh, cover_h, top_used, reserve)
+    local TALL_LINES = 7
+    local lines = (cover_h >= TALL_LINES * title_lh) and 3 or 2
+    local room = math.max(math.floor(title_lh), cover_h - top_used - reserve)
+    return math.min(math.floor(lines * title_lh), room)
+end
+
 -- Forward declaration so HeroCard.buildStatusRow below can reference
 -- buildLine before the function body is parsed. Lua free-variable
 -- resolution captures by lexical position, so without this the call
 -- inside buildStatusRow would resolve to a missing global.
 local buildLine
+
+-- communityRating(book, source_remote) -> the display-only rating the top
+-- panel shows in place of the reader's tappable stars, or nil: a remote
+-- source book's own (community_rating, out of five), or, for a MangaDex
+-- download (a panel built from the file, which holds no such rating), what
+-- its remote record shows, unless the reader rated the book themselves.
+-- Asked of MangaDex only when it is already loaded.
+function HeroCard.communityRating(book, source_remote)
+    if type(book) ~= "table" then return nil end
+    if source_remote then return tonumber(book.community_rating) end
+    if tonumber(book.rating) then return nil end
+    local MD = package.loaded["lib/bookshelf_mangadex_source"]
+    return type(MD) == "table" and MD.downloadRating and tonumber(MD.downloadRating(book.filepath)) or nil
+end
 
 -- buildStatusRow(book, state, width) — module-level helper that produces the
 -- exact status block (status TextBoxWidget + hairline + small gap) rendered
@@ -420,6 +447,27 @@ local buildLine
 -- progress tick swaps the strip in place. Drawn in the status region's face
 -- and the shelf's ink, and the bar is the %bar token's own, so it follows the
 -- reader's bar style and colours on every theme.
+-- quoteShown(template, text, book, blurb) -> true when the description area
+-- is showing this book's %quote and not its blurb: the template has %quote
+-- and the text it expanded to holds the highlight. What the template says is
+-- not enough: "[if:quote]%quote[/if][if:not quote]%description[/if]" shows
+-- one or the other, book by book (issue 599). blurb: the book's %description
+-- as expanded, when the template has that token too; the blurb on screen
+-- keeps the tap on the book's details, as before.
+function HeroCard.quoteShown(template, text, book, blurb)
+    if type(template) ~= "string" or type(text) ~= "string" then return false end
+    if not (template:find("%%quote%f[^%w_]") or template:find("%%quote$")) then return false end
+    if type(blurb) == "string" then
+        local head = blurb:gsub("^%s+", ""):sub(1, 40)
+        if head ~= "" and text:find(head, 1, true) then return false end
+    end
+    local ok, q = pcall(function()
+        return require("lib/bookshelf_quotes").forBook(book and book.filepath)
+    end)
+    if not (ok and type(q) == "table" and type(q.text) == "string" and q.text ~= "") then return false end
+    return text:find(q.text, 1, true) ~= nil
+end
+
 function HeroCard.buildJobRow(region, width)
     local ok_p, Progress = pcall(require, "lib/bookshelf_scan_progress")
     local job = ok_p and Progress.active() and Progress.job()
@@ -875,6 +923,19 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
         if hardcover_mode and rating == nil then
             hardcover_mode = false
         end
+        -- A registered source's book that is not on the device (a MangaDex
+        -- chapter not downloaded): there is no file to keep the reader's own
+        -- rating in, so no tappable stars. A rating the source gives
+        -- (community_rating, out of five) shows instead, display-only, the
+        -- same way the Hardcover one does.
+        local Sources = package.loaded["lib/bookshelf_sources"]
+        local source_remote = type(book.filepath) == "string" and Sources and Sources.isRemotePath
+            and Sources.isRemotePath(book.filepath) or false
+        local community = not hardcover_mode and HeroCard.communityRating(book, source_remote) or nil
+        if community then
+            hardcover_mode = true
+            rating = community
+        end
         -- Tappable local rating only when the Rating region is enabled. When
         -- it's disabled the user has opted out of hero stars entirely, so we
         -- must NOT fall back to it -- only Hardcover community stars (above)
@@ -882,7 +943,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
         -- And only on the books the row's own choice names (issue 484): all of
         -- them, rated and finished ones, or rated ones only.
         local show_interactive = (not regions.rating.disabled) and self.on_rating_change ~= nil
-            and Regions.ratingShown(regions.rating.show, book)
+            and Regions.ratingShown(regions.rating.show, book) and not source_remote
         if not hardcover_mode and show_interactive then
             rating = tonumber(book.rating) or 0
         end
@@ -1039,8 +1100,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
             end
             local reserve = regionLineH(regions.author)
                 + regionLineH(regions.metadata) + Space.padding.default * 2
-            local max_title_h = math.max(math.floor(title_lh),
-                cover_h - top_used - reserve)
+            local max_title_h = titleCapH(title_lh, cover_h, top_used, reserve)
             right_top[#right_top + 1] =
                 buildLine(title_text, regions.title, right_w, book, max_title_h)
         end
@@ -1117,9 +1177,20 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
     -- opened book renders as a floating "Reading" word with dead space
     -- to its right instead of collapsing.
     if not regions.progress.disabled then
-        local progress_text = Tokens.expand(regions.progress.template, book, state)
+        -- An online book with no progress to show (Sources.noPosition: an
+        -- OPDS entry or a MangaDex volume not downloaded, at 0 or unknown)
+        -- expands as one with no percentage, so its line collapses and the
+        -- space goes to the description and pills rather than to a 0% bar.
+        local pbook = book
+        local Srcs = package.loaded["lib/bookshelf_sources"]
+        if book and book.book_pct and Srcs and Srcs.noPosition and Srcs.noPosition(book) then
+            pbook = {}
+            for k, v in pairs(book) do pbook[k] = v end
+            pbook.book_pct, pbook.percent_finished = nil, nil
+        end
+        local progress_text = Tokens.expand(regions.progress.template, pbook, state)
         progress_text = stripStyleTags(progress_text)
-        if not (book and book.book_pct) then
+        if not (pbook and pbook.book_pct) then
             -- THE MODIFIER COMES OFF WITH THE TOKEN. This stripped a bare
             -- "%bar" and left "{rel}" standing as literal text in the hero --
             -- reported against an OPDS preview, which is the reliable way to
@@ -1138,7 +1209,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                 :gsub("%%spacer", "")
         end
         if not Tokens.isEmpty(progress_text) then
-            right_bottom[#right_bottom + 1] = buildLine(progress_text, regions.progress, right_w, book)
+            right_bottom[#right_bottom + 1] = buildLine(progress_text, regions.progress, right_w, pbook)
         end
     end
 
@@ -1182,9 +1253,11 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
     end
 
     -- Description (fills the slack between right_top and right_bottom)
-    local desc_text = ""
+    local desc_text, desc_quote = "", false
     if not regions.description.disabled then
         desc_text = Tokens.expand(regions.description.template, book, state)
+        desc_quote = HeroCard.quoteShown(regions.description.template, desc_text, book,
+            regions.description.template:find("%%description") and Tokens.expand("%description", book, state) or nil)
         desc_text = stripStyleTags(desc_text)
         -- Normalize line endings, then clamp any run of newlines mixed
         -- with whitespace-only lines down to a clean \n\n paragraph break.
@@ -1239,6 +1312,10 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
 
             local desc_group = VerticalGroup:new{ align = "left" }
             local total_h = 0
+            -- Whether the area shows less than its whole text: a paragraph
+            -- left out, or one ending in an ellipsis (issue 599).
+            local shown = 0
+            local cut = false
             for i, ptext in ipairs(paragraphs) do
                 local gap = (i > 1) and para_gap or 0
                 if total_h + gap >= available then break end
@@ -1275,7 +1352,10 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                 }
                 desc_group[#desc_group + 1] = pwid
                 total_h = total_h + pwid:getSize().h
+                shown = i
+                if pwid.line_with_ellipsis then cut = true end
             end
+            if shown < #paragraphs then cut = true end
             if #desc_group > 0 then
                 -- Tappable wrapper: tapping the description opens the
                 -- full text in a scrollable viewer. Useful when the
@@ -1285,8 +1365,12 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                 if self.on_description_tap then
                     local DescTap = InputContainer:extend{}
                     local hero    = self
+                    -- What the area shows, for the tap: a highlight (%quote)
+                    -- opens in full, with where it is (issue 599); anything
+                    -- else, the book's details as before.
+                    local info = { quote = desc_quote, cut = cut }
                     function DescTap:onTap()
-                        hero.on_description_tap(hero.book)
+                        hero.on_description_tap(hero.book, info)
                         return true
                     end
                     local desc_size = desc_group:getSize()

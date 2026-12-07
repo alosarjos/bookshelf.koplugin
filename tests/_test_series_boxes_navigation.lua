@@ -47,8 +47,10 @@ local function widget(raw)
         _clearDpadFocus=function() end, _syncPageFromCursor=function() end,
         _clampCursor=function() end, _swapShelvesInPlace=function() end,
         _markOpdsNav=function() end, _rebuild=function() end,
+        _rebuildRefreshBelowHero=function() end,
         _fetchChipItems=function() return raw,#raw end,
         _jumpScanList=function() return raw,"title","test" end,
+        _shelfSourceRecordFor=function() return nil end,
     }
     for _,name in ipairs({"_seriesBoxesEnabled","_coverSeriesBoxes","_prepareSpineItems","_spineCachedFetch",
         "_spineItemsSig","_spineUpdateBookCounts","_serializeDrillPath","_restoreDrillPath",
@@ -78,6 +80,26 @@ t.test("opt-in is per shelf; grids, searches, single-series shelves and remote f
     tab.source=nil; w._opdsEffectiveTab=function() return {} end
     assert(w:_prepareSpineItems(raw,2)==raw)
     tab={}
+end)
+
+-- Issue 640: a fetch-mode source's books (a library server's) are boxed on the shelf
+-- itself, never inside one of its own folders, where its order stands.
+t.test("a paged source's books are boxed at the top level, not inside its folders", function()
+    local Sources=require("lib/bookshelf_sources")
+    assert(Sources.register("demo640",{api=1,label=function() return "Demo" end,
+        available=function() return true end,fetch=function() return {} end}))
+    local raw={book(1,"Saga"),book(2,"Saga")}
+    for _,b in ipairs(raw) do b.source_kind="demo640" end
+    tab={series_boxes=true}
+    local w=widget(raw)
+    local ok,err=pcall(function()
+        eq(#w:_prepareSpineItems(raw,2),1,"boxed at the top level")
+        w._drilldown_path={{kind="source_nav"}}
+        eq(#w:_prepareSpineItems(raw,2),2,"boxed inside the source's folder")
+    end)
+    Sources.unregister("demo640")
+    tab={}
+    assert(ok,err)
 end)
 
 t.test("grouping happens before cache signatures, counts and letter-jump positions", function()
@@ -191,6 +213,61 @@ t.test("restart intersects saved file identifiers with current membership and ne
     Repo.findGroup=nil
 end)
 
+t.test("a source's books in a box survive a restart (issue 634)", function()
+    -- A Kindle Virtual Library shelf: two of the series' books are in the
+    -- library, two only the source has. The library's Series group knows
+    -- only its own; the shelf's source supplies the rest.
+    tab={series_boxes=true}
+    local w=widget({})
+    local k3,k4=book(3,"Saga"),book(4,"Saga")
+    k3.filepath,k4.filepath="/kindle/3.kfx","/kindle/4.kfx"
+    w:_expandSeries(Boxes.box({book(1,"Saga"),book(2,"Saga"),k3,k4},"Saga"))
+    local saved=w:_serializeDrillPath()
+    eq(#saved[1].series_box_files,4)
+    local src={[k3.filepath]=k3,[k4.filepath]=k4}
+    w._shelfSourceRecordFor=function() return function(fp) return src[fp] end end
+    Repo.findGroup=function(_kind,label)
+        return {series_name=label,books={book(1,"Saga"),book(2,"Saga")}}
+    end
+    w._drilldown_path={}; w:_restoreDrillPath(saved)
+    eq(#w._drilldown_path[1].payload.books,4)
+    -- None of it in the library: the box still comes back, from the source.
+    Repo.findGroup=function() return nil end
+    w._drilldown_path={}; w:_restoreDrillPath(saved)
+    eq(#w._drilldown_path,1); eq(#w._drilldown_path[1].payload.books,2)
+    -- And a file neither has is still dropped (never widened).
+    src={}
+    w._drilldown_path={}; w:_restoreDrillPath(saved)
+    eq(#w._drilldown_path,0)
+    Repo.findGroup=nil
+end)
+
+t.test("a Kindle book converted since the box was saved still comes back (issue 634)", function()
+    -- Saved while the book was its .kfx; the listing now gives the converted
+    -- copy as its path, with the .kfx as kindle_source_path.
+    tab={series_boxes=true, source={kind="kindle"}}
+    local w=widget({})
+    local k=book(3,"Saga"); k.filepath="/mnt/us/documents/B0001.kfx"
+    w:_expandSeries(Boxes.box({book(1,"Saga"),k},"Saga"))
+    local saved=w:_serializeDrillPath()
+    local converted={filepath="/cache/B0001.epub",kindle_source_path="/mnt/us/documents/B0001.kfx",
+        title="Book 3",series_name="Saga",series_num="3",is_kindle=true}
+    local Sources=package.loaded["lib/bookshelf_sources"]
+    package.loaded["lib/bookshelf_sources"]={get=function() return {} end, isPaged=function() return false end,
+        isRemotePath=function() return false end,
+        list=function() return {converted} end}
+    local real_for = method("_shelfSourceRecordFor", env)
+    w._shelfSourceRecordFor=real_for
+    Repo.findGroup=function(_kind,label) return {series_name=label,books={book(1,"Saga")}} end
+    w._drilldown_path={}; w:_restoreDrillPath(saved)
+    eq(#w._drilldown_path[1].payload.books,2,"the converted book was dropped")
+    local fps={}
+    for _,b in ipairs(w._drilldown_path[1].payload.books) do fps[b.filepath]=true end
+    assert(fps["/cache/B0001.epub"],"it should come back as the converted copy, which is what opens")
+    package.loaded["lib/bookshelf_sources"]=Sources
+    Repo.findGroup=nil
+end)
+
 t.test("inside a drilled box set every book faces out; elsewhere the shelf's choice holds", function()
     -- The shelf's own choice comes from SpineShelf.faceOutFor (tested on its
     -- own); what is tested here is the box set's override.
@@ -204,6 +281,10 @@ t.test("inside a drilled box set every book faces out; elsewhere the shelf's cho
     eq(faceOut({_drilldown_path={{kind="series",payload={series_name="Saga"},label="Saga"}}}),"none",
         "a series stack opened (not a box) changed the face-out choice")
     eq(faceOut({_drilldown_path={}}),"none")
+    -- A registered source's box set (a MangaDex title or volume) too, but not
+    -- one of its plain folders.
+    eq(faceOut({_drilldown_path={{kind="source_nav",payload={source_kind="mangadex",series_box=true}}}}),"all")
+    eq(faceOut({_drilldown_path={{kind="source_nav",payload={source_kind="mangadex"}}}}),"none")
     tab.spine_face_out=nil
     package.loaded["lib/bookshelf_spine_shelf"]=saved_ss
 end)

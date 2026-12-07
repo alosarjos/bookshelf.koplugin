@@ -17,6 +17,7 @@
 
 local BulkActions = {}
 local _ = require("lib/bookshelf_i18n").gettext
+local N_ = require("lib/bookshelf_plural").ngettext
 local T = require("ffi/util").template
 
 local function _resolveLabel(count)
@@ -357,6 +358,14 @@ function BulkActions.show(opts)
                     end
                     if draft.status then
                         ok = safe("status", function()
+                            local Park = require("lib/bookshelf_reader_park")
+                            -- Unopened also clears the reading position, which
+                            -- a parked reader of this book would write back:
+                            -- finish the park first, as the popup's status
+                            -- change does.
+                            if draft.status == "new" and Park.isParked() and Park.parkedFile() == fp then
+                                pcall(Park.runInFileManager, function() end)
+                            end
                             local DocSettings = require("docsettings")
                             local ds = DocSettings:open(fp)
                             local summary = ds:readSetting("summary") or {}
@@ -368,6 +377,7 @@ function BulkActions.show(opts)
                                 ds:delSetting("last_page")
                             end
                             ds:flush()
+                            Park.adoptSummary(fp)
                         end, fp) and ok
                     end
                     if draft.rating ~= false then
@@ -522,10 +532,10 @@ function BulkActions.show(opts)
         -- Whole phrases, each with its noun, for the translators.
         local parts = {}
         if add > 0 then
-            parts[#parts + 1] = add == 1 and _("Add to 1 collection") or T(_("Add to %1 collections"), add)
+            parts[#parts + 1] = T(N_("Add to %1 collection", "Add to %1 collections", add), add)
         end
         if rem > 0 then
-            parts[#parts + 1] = rem == 1 and _("Remove from 1 collection") or T(_("Remove from %1 collections"), rem)
+            parts[#parts + 1] = T(N_("Remove from %1 collection", "Remove from %1 collections", rem), rem)
         end
         return table.concat(parts, ", ")
     end

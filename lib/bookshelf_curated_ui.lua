@@ -19,6 +19,7 @@ UI.ICON_ADD    = "\u{ECDA}"   -- book-plus
 UI.ICON_REMOVE = "\u{ECD8}"   -- book-minus
 UI.ICON_SHELF  = "\u{E7BA}"   -- book-multiple
 UI.ICON_FACE   = "\u{E7B9}"   -- book: cover forward
+UI.ICON_FLAT   = "\u{E7BB}"   -- book-multiple-variant: a stack, lying flat
 -- The shelf's very start and end, for a book's and a pinned piece's menus;
 -- the double chevrons beside them are a page (module_grid_session).
 UI.ICON_FIRST  = "\u{ECFF}"   -- page-first
@@ -124,7 +125,9 @@ function UI.newShelf(label, after_id, view_mode)
     tab.sort_priority = (ok and Editor and Editor.sourceSortDefaults and Editor.sourceSortDefaults("collection"))
         or { { key = "collection_order", reverse = false }, { key = "last_opened", reverse = true } }
     tab.view_mode = (view_mode == "covers" or view_mode == "list") and view_mode or "spines"
-    tab.spine_face_out = { chosen = true }
+    -- Every book cover forward, as a display shelf stands; Arrange turns
+    -- any one spine out or lays it flat.
+    tab.spine_face_out = "all"
     -- No dealt ornaments: a hand-ordered shelf is arranged by pinning
     -- pieces where they belong (maintainer).
     tab.ornament_frequency = 0

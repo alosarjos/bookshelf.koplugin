@@ -401,13 +401,49 @@ local function genreData(filepath, cb, info, cp)
     return resolved, { calibre = calibre, embedded = embedded }
 end
 
+-- ─── a comic's ComicInfo.xml (issue 482) ────────────────────────────────────
+-- What KOReader knows of a CBZ is its file name: no title, writers, series
+-- or blurb. A comic archive that carries a ComicInfo.xml has all of those,
+-- read in the background with its date (lib/bookshelf_published comic), and
+-- they stand in for KOReader's own here. Custom metadata and Calibre still
+-- come first (_resolveTextMeta): this only replaces what BIM would have said.
+--
+-- Repo._withComicInfo(fp, info) -> info, or a copy of it with the comic's
+-- fields. A field, not a local: this file is at Lua's 200-local limit.
+function Repo._withComicInfo(fp, info)
+    local ok, ci = pcall(function() return require("lib/bookshelf_published").comic(fp) end)
+    if not (ok and type(ci) == "table") then return info end
+    local out = {}
+    for k, v in pairs(info or {}) do out[k] = v end
+    local num = ci.number and tonumber(ci.number)
+    local vol = ci.volume and tonumber(ci.volume)
+    if ci.title then
+        out.title = ci.title
+    elseif ci.series then
+        -- No title of its own: an issue is named by its series and number.
+        out.title = ci.series .. ((ci.number and (" #" .. ci.number))
+                                 or (ci.volume and (", Vol. " .. ci.volume)) or "")
+    end
+    local who = ci.writer or ci.penciller
+    if who then out.authors = who:gsub("%s*[,;]%s*", "\n") end
+    if ci.series then
+        out.series = ci.series
+        out.series_index = num or vol
+    end
+    if ci.summary then out.description = ci.summary end
+    if ci.genre or ci.tags then out.keywords = ci.genre or ci.tags end
+    if ci.language then out.language = ci.language end
+    return out
+end
+
 -- ─── textual metadata resolution ─────────────────────────────────────────────
 -- One place where a book's title / authors / series / language are decided,
 -- for BOTH record builders (buildBookMeta and _buildLightMetaFromInfo). They
 -- carried a copy of this chain each, and a copy that drifts is exactly how the
 -- shelf and the chips built from it end up disagreeing about the same book.
 --
--- Priority: KOReader custom metadata > Calibre > BIM > filename.
+-- Priority: KOReader custom metadata > Calibre > BIM (a comic's ComicInfo.xml
+-- over it, Repo._withComicInfo) > filename.
 --
 --   * custom metadata is the user (or a plugin acting for them) saying what
 --     this book IS -- the only source here that is a statement rather than an
@@ -1480,6 +1516,8 @@ function Repo.buildBookMeta(filepath, opts)
     -- fields Calibre doesn't track: cover_bb (binary), has_cover,
     -- page_count. Where Calibre has no entry for a book (non-Calibre
     -- libraries, or new books not yet imported), we fall back to BIM.
+    -- A comic's own ComicInfo.xml over what KOReader read of it (issue 482).
+    info = Repo._withComicInfo(filepath, info)
     local cb = _calibreMetadataFor(filepath)
     -- One read of the book's custom metadata, shared by the text resolution
     -- and the genre source below (the genre path used to make this read on
@@ -1700,7 +1738,7 @@ end
 -- per-book entry point (used when a caller doesn't want to materialize
 -- the whole map, and as the fallback path inside the cache builder).
 local function _buildLightMetaFromInfo(fp, info)
-    info = info or {}
+    info = Repo._withComicInfo(fp, info or {})
     local cb = _calibreMetadataFor(fp)
     local cp = _customPropsFor(fp)
 
@@ -2649,14 +2687,14 @@ end
 -- forever). Global rather than per-book, matching bookends, where the same two
 -- tokens report the day's total and the *_book variants report one title.
 --
--- Read-only connection with a short busy_timeout, like countStartedBooks: the
--- statistics plugin may be mid-write, and a shelf render must never block on
--- it or take the paint down.
---
--- Per-page duration is CAPPED the same way ReaderStatistics caps it, because
--- the day a reader falls asleep with the book open would otherwise read as
--- eight hours. Distinct (book, page) pairs are counted, so re-reading a page
--- does not inflate the count.
+-- Counted as KOReader's own statistics screens count them, through the same
+-- helper as the Reading stats and Reading goals cards
+-- (lib/bookshelf_reading_time): the rescaled page_stat view, distinct (book,
+-- page) pairs, durations summed as recorded. KOReader already caps each page
+-- visit at its max page duration when it writes the row, so the day a reader
+-- falls asleep with the book open does not read as eight hours; a second cap
+-- here made the token disagree with KOReader's today screen. Read-only, short
+-- busy timeout: a shelf render must never block on the statistics plugin.
 local _today_stats = { value = nil, expires_at = 0 }
 
 function Repo.todayStats()
@@ -2664,40 +2702,11 @@ function Repo.todayStats()
     if _today_stats.value ~= nil and now < _today_stats.expires_at then
         return _today_stats.value or nil
     end
-    local result
-    local ok = pcall(function()
-        local DataStorage = require("datastorage")
-        local path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
-        local lfs = require("libs/libkoreader-lfs")
-        if lfs.attributes(path, "mode") ~= "file" then return end
-        local t = os.date("*t", now)
-        local day_start = os.time({
-            year = t.year, month = t.month, day = t.day,
-            hour = 0, min = 0, sec = 0,
-        })
-        local stats = G_reader_settings:readSetting("statistics")
-        local max_sec = (stats and stats.max_sec) or 120
-        local SQ3 = require("lua-ljsqlite3/init")
-        local conn = SQ3.open(path, "ro")
-        local ok_q, err = pcall(function()
-            conn:exec("PRAGMA busy_timeout=200;")
-            local stmt = conn:prepare(
-                "SELECT count(*), sum(d) FROM ("
-                .. "  SELECT min(sum(duration), ?) AS d FROM page_stat "
-                .. "  WHERE start_time >= ? GROUP BY id_book, page)")
-            local row = stmt:reset():bind(max_sec, day_start):step()
-            stmt:close()
-            if row then
-                result = {
-                    pages   = tonumber(row[1]) or 0,
-                    minutes = math.floor((tonumber(row[2]) or 0) / 60 + 0.5),
-                }
-            end
-        end)
-        conn:close()
-        if not ok_q then error(err) end
+    local RT = require("lib/bookshelf_reading_time")
+    local result = RT.withStats(function(conn)
+        local secs, pages = RT.period(conn, RT.dayStart(now))
+        return { pages = pages, minutes = math.floor(secs / 60 + 0.5) }
     end)
-    if not ok then result = nil end
     -- false rather than nil so a genuine failure is remembered for the TTL
     -- instead of retrying the query on every token expansion.
     _today_stats.value = result or false
@@ -3072,6 +3081,21 @@ function Repo.lightMetaReady(fps)
     _bumpDataGeneration()
 end
 
+-- Repo.comicInfoReady(fps): comics whose ComicInfo.xml was just read
+-- (lib/bookshelf_published on_comic). Their records were built from the file
+-- name: drop them, light and full, and the groups built from them, so the
+-- next lookup takes the comic's own title, writers and series.
+function Repo.comicInfoReady(fps)
+    for _k, entry in pairs(_light_meta_cache) do
+        for _i, fp in ipairs(fps or {}) do
+            if entry.map then rawset(entry.map, fp, nil) end
+        end
+    end
+    for _i, fp in ipairs(fps or {}) do _meta_record_cache[fp] = nil end
+    Repo.invalidateBookCache("comicinfo")
+    _bumpDataGeneration()
+end
+
 function Repo.invalidateLightMeta()
     _bumpDataGeneration()
     _light_meta_cache = {}
@@ -3196,6 +3220,11 @@ function Repo.readProgress(filepath)
             status = summary.status
             rating = tonumber(summary.rating)
             _finished_on[filepath] = summary.modified or false
+            -- A sidecar actually read tells the finished-books record whether
+            -- this book is finished, so it still counts once deleted. Only
+            -- here: no summary (a deleted file, an unmounted card) says
+            -- nothing, and must not forget a finished book.
+            Repo._ledgerSeen(filepath, summary.status, ok_md5 and md5 or nil, summary.modified)
         end
         local stable_on = _stablePagesOn(ds)
         local ok_pm, stable_pages = pcall(ds.readSetting, ds, "pagemap_doc_pages")
@@ -3568,6 +3597,45 @@ local function _dirsChanged(dirs)
     return false
 end
 
+-- Repo._listingsChanged(listings) -> true when a directory the walk listed
+-- now holds a name it did not, or lost one (or is gone).
+--
+-- _dirsChanged trusts a directory's mtime to move when its contents do. A
+-- book copied from a computer over USB can break that: calibre writing to a
+-- FAT reader from Windows (and likely macOS) leaves the folder's modified
+-- time as it was, so the walk saved last session was taken as current and
+-- the new books never showed (Reddit report: "I end up having to run the
+-- indexing and it scans all 1000+ books"). Reading each listed directory's
+-- names asks the contents themselves, with no stat per entry. Too slow for
+-- every shelf build, and kept off the start-up path the saved walk exists to
+-- make quick: the shelf asks Repo.verifyWalk in the background a few seconds
+-- after it opens, and after a USB unplug. Sidecars (.sdr) and hidden names
+-- are left out: opening a book makes one, and that is not a new book.
+-- A field, not a local: this file is at Lua's 200-local limit.
+function Repo._listingsChanged(listings)
+    if type(listings) ~= "table" then return true end
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not (ok_lfs and lfs and lfs.dir) then return true end
+    local function counts(name)
+        return name:sub(1, 1) ~= "." and name:sub(-4) ~= ".sdr"
+    end
+    for dir, set in pairs(listings) do
+        local want = 0
+        for name in pairs(set) do if counts(name) then want = want + 1 end end
+        local have, extra = 0, false
+        local ok = pcall(function()
+            for name in lfs.dir(dir) do
+                if counts(name) then
+                    have = have + 1
+                    if not set[name] then extra = true; break end
+                end
+            end
+        end)
+        if not ok or extra or have ~= want then return true end
+    end
+    return false
+end
+
 -- ─── walk disk snapshot ──────────────────────────────────────────────────────
 -- _walk_cache is memory-only, so the recursive directory walk ran on every
 -- cold start: 135ms for 247 files across 29 directories on a PW5, and it
@@ -3816,6 +3884,21 @@ local function cachedWalk(home, depth)
     return copy
 end
 
+-- Repo.verifyWalk() -> true when a walk this session holds (from this
+-- session or the saved one from the last) no longer matches its
+-- directories' contents (Repo._listingsChanged), which it then drops so the
+-- next build walks again. A copy over USB may have left every folder's mtime
+-- as it was. Nothing to do (false) before the session's first walk.
+function Repo.verifyWalk()
+    for _key, entry in pairs(_walk_cache) do
+        if entry and entry.listings and Repo._listingsChanged(entry.listings) then
+            Repo.invalidateWalkCache()
+            return true
+        end
+    end
+    return false
+end
+
 -- Repo.countFinishedBooks() -> how many books in the library are Finished.
 --
 -- For the %books_read token (a Reddit request: "a 'books read: NNNN' line in
@@ -3866,6 +3949,26 @@ local function _librarySourceStatusCounts()
         counts[st] = (counts[st] or 0) + 1
     end
     return counts, #books
+end
+
+-- Repo._ledgerSeen(fp, status, md5, on): tell the finished-books record
+-- (lib/bookshelf_finished_ledger) what a book's sidecar says now. Never lets
+-- a failure there reach the progress read.
+function Repo._ledgerSeen(fp, status, md5, on)
+    local ok, L = pcall(require, "lib/bookshelf_finished_ledger")
+    if ok and L then pcall(L.seen, fp, status, md5, on) end
+end
+
+-- Repo._finishedEntry(fp) -> { fp, md5, on } for a book seen finished, recorded
+-- as it goes. The checksum comes from the record when the book is in it, so a
+-- recount does not open every finished book's sidecar again.
+function Repo._finishedEntry(fp)
+    local ok, L = pcall(require, "lib/bookshelf_finished_ledger")
+    if not (ok and L) then return { fp = fp } end
+    local md5 = L.knownMd5(fp) or Repo._sidecarMd5(fp)
+    local e = { fp = fp, md5 = md5, on = Repo.finishedOn(fp) }
+    pcall(L.seen, fp, "finished", md5, e.on)
+    return e
 end
 
 local FINISHED_COUNT_TTL = 24 * 60 * 60
@@ -3920,13 +4023,18 @@ local function _finishedCountWalked()
     end
     local home  = HomeDir.get() or "/"
     local depth = BookshelfSettings.read("latest_walk_depth") or 3
-    local n = 0
+    local live = {}
     for _i, c in ipairs(cachedWalk(home, depth) or {}) do
         local _pct, status = Repo.progressFor(c.fp)
         -- Both spellings: readProgress normalises complete -> finished, but
         -- accept the raw value too so this cannot break if that mapping moves.
-        if status == "finished" or status == "complete" then n = n + 1 end
+        if status == "finished" or status == "complete" then
+            live[#live + 1] = Repo._finishedEntry(c.fp)
+        end
     end
+    -- One per book (the same book under two paths counts once), plus the
+    -- finished books whose files have been deleted since.
+    local n = #require("lib/bookshelf_finished_ledger").counted(live)
     _finished_count.value = n
     _finished_count.expires_at = now + 60
     _saveFinishedCount(n)
@@ -7266,6 +7374,30 @@ end
 -- books"). Under the library root it reuses the library's own walk and
 -- light-meta cache, so opening a folder costs no second pass over the disk;
 -- a folder outside it is walked on its own.
+-- Repo._walkReaches(lib_root, root, depth) -> does the library walk from
+-- lib_root (walkBooks) reach the folder root, so its books can be taken from
+-- that walk? Not when a folder on the way is one the walk passes over: a
+-- hidden one (a Kobo keeps KOReader in .adds), a system folder, one of
+-- KOReader's own in its data folder (Tomedown exports highlights to
+-- koreader/clipboard/tomedown, GitHub issue 632), or one deeper than the walk
+-- goes. root must lie under lib_root.
+function Repo._walkReaches(lib_root, root, depth)
+    local rel = root:sub(#lib_root + 2)
+    if rel == "" then return true end
+    local ko_dir = Repo._koreaderDataDir()
+    local parent, n = lib_root, 0
+    for part in rel:gmatch("[^/]+") do
+        n = n + 1
+        if n > depth then return false end
+        if part:sub(1, 1) == "." or part:sub(-4) == ".sdr" or _skipDir(parent, part) then
+            return false
+        end
+        if ko_dir and parent == ko_dir and Repo._KO_OWN_DIRS[part] then return false end
+        parent = parent .. "/" .. part
+    end
+    return true
+end
+
 function Repo.getFolderSections(limit, offset, sort_priority_override, filter, opts)
     local _t0 = _gettime()
     local lib_root = _resolveLibraryRoot()
@@ -7280,7 +7412,11 @@ function Repo.getFolderSections(limit, offset, sort_priority_override, filter, o
     if lib_root and root ~= lib_root then
         local lr = lib_root
         while #lr > 1 and lr:sub(-1) == "/" do lr = lr:sub(1, -2) end
-        if root:sub(1, #lr + 1) == lr .. "/" then walk_root = lr end
+        -- Inside the library: its books come from the library's own walk,
+        -- already cached, if that walk reaches the folder at all.
+        if root:sub(1, #lr + 1) == lr .. "/" and Repo._walkReaches(lr, root, depth) then
+            walk_root = lr
+        end
     end
     local walk = cachedWalk(walk_root, depth)
     if walk_root ~= root then

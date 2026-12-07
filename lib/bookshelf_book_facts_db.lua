@@ -55,6 +55,11 @@ CREATE TABLE IF NOT EXISTS book_facts (
     highlights    INTEGER,
     highlights_mtime INTEGER
 );
+CREATE TABLE IF NOT EXISTS finished_books (
+    key         TEXT PRIMARY KEY,
+    fp          TEXT,
+    finished_on TEXT
+);
 ]]
 -- Columns added after the first release of the table, for a database made
 -- before them: ALTER TABLE fails harmlessly where a column is there already.
@@ -74,6 +79,14 @@ local ADDED_COLUMNS = {
     -- the file's mtime when it was read. "" means looked, found none.
     "pubdate TEXT",
     "pubdate_mtime INTEGER",
+    -- Read right to left (manga): 1 or 0, read out of the book file with its
+    -- date (lib/bookshelf_file_facts: ComicInfo's Manga, the EPUB spine's
+    -- page-progression-direction). NULL: not read yet.
+    "rtl INTEGER",
+    -- A comic archive's ComicInfo.xml fields (issue 482), packed by
+    -- lib/bookshelf_file_facts encodeComic, read with the date and the
+    -- direction. "" means read, none found; NULL not read yet.
+    "comic TEXT",
 }
 
 local _db
@@ -85,7 +98,18 @@ local _memo  = {}
 -- Every stored publication date, read in one query the first time one is
 -- asked for (publishedMap), and kept current by put and drop.
 local _pd_map = nil
+-- Every stored ComicInfo field string, read the same way (comicMap).
+local _ci_map = nil
 local _dirty = {}
+-- The books seen finished (lib/bookshelf_finished_ledger): key -> { key, fp,
+-- on }, read whole the first time it is asked for (a row per finished book,
+-- so small), with fp -> key beside it. Pending writes: key -> true | "delete".
+local _fin, _fin_fp = nil, nil
+local _fin_dirty = {}
+-- After a failed read: when to try again (a success clears it). Not on every
+-- ask: a sidecar parse asks two to four times.
+local _fin_retry_at = nil
+local FIN_RETRY_S = 60
 
 -- open() -> db | nil, reason
 function M.open()
@@ -130,6 +154,9 @@ end
 function M.forgetMemo()
     _memo, _dirty = {}, {}
     _pd_map = nil
+    _fin, _fin_fp, _fin_dirty = nil, nil, {}
+    _fin_retry_at = nil
+    _ci_map = nil
 end
 
 -- A store that will not open must degrade to "we know nothing", never to an
@@ -165,12 +192,15 @@ local function _rowToFacts(row)
     e.rpm  = tonumber(row[14])
     e.pd   = row[15] ~= nil and tostring(row[15]) or nil
     e.pdm  = tonumber(row[16])
+    -- 1 or 0, kept as a number: put() takes false to mean "clear".
+    e.rtl  = tonumber(row[17])
+    e.ci   = row[18] ~= nil and tostring(row[18]) or nil
     return e
 end
 
 local SELECT_COLS =
     "fp, pages, pages_src, r, g, b, aspect, status, status_known, sidecar_mtime, "
-    .. "highlights, highlights_mtime, rprog, rprog_mtime, pubdate, pubdate_mtime"
+    .. "highlights, highlights_mtime, rprog, rprog_mtime, pubdate, pubdate_mtime, rtl, comic"
 
 -- get(fp) -> facts | nil
 -- Keys match the entries the settings store used, so the call sites that read
@@ -191,8 +221,9 @@ function M.get(fp)
     return e
 end
 
--- publishedMap() -> { [fp] = { pd = "YYYY-MM-DD" | "", pdm = mtime } } for every
--- book whose file has been read for a date ("" = read, none found), or nil
+-- publishedMap() -> { [fp] = { pd = "YYYY-MM-DD" | "", pdm = mtime, rtl = 1|0 } }
+-- for every book whose file has been read for a date ("" = read, none found)
+-- or its reading direction (rtl: 1 right to left, 0 not, nil not read), or nil
 -- when the store cannot be read. One statement, once a session: the
 -- Publication year sort asks for every book on the shelf, and a query per
 -- book was 5.9 s for 1,615 books on a PW5 in each new session.
@@ -200,11 +231,14 @@ function M.publishedMap()
     if _pd_map then return _pd_map end
     local map = with(function(db)
         local out = {}
-        local st = db:prepare("SELECT fp, pubdate, pubdate_mtime FROM book_facts WHERE pubdate IS NOT NULL")
+        local st = db:prepare("SELECT fp, pubdate, pubdate_mtime, rtl FROM book_facts"
+            .. " WHERE pubdate IS NOT NULL OR rtl IS NOT NULL")
         st:reset()
         local row = st:step()
         while row do
-            out[tostring(row[1])] = { pd = tostring(row[2]), pdm = tonumber(row[3]) }
+            out[tostring(row[1])] = { pd = row[2] ~= nil and tostring(row[2]) or nil,
+                                      pdm = tonumber(row[3]),
+                                      rtl = tonumber(row[4]) }
             row = st:step()
         end
         return out
@@ -212,9 +246,34 @@ function M.publishedMap()
     if not map then return nil end
     -- Writes this session made that are not flushed yet.
     for fp, e in pairs(_memo) do
-        if e and e.pd ~= nil then map[fp] = { pd = e.pd, pdm = e.pdm } end
+        if e and (e.pd ~= nil or e.rtl ~= nil) then map[fp] = { pd = e.pd, pdm = e.pdm, rtl = e.rtl } end
     end
     _pd_map = map
+    return map
+end
+
+-- comicMap() -> { [fp] = packed ComicInfo fields | "" } for every comic whose
+-- file has been read (lib/bookshelf_file_facts encodeComic; "" = none found),
+-- or nil when the store cannot be read. One statement a session: the shelf's
+-- records ask for it for every comic they build.
+function M.comicMap()
+    if _ci_map then return _ci_map end
+    local map = with(function(db)
+        local out = {}
+        local st = db:prepare("SELECT fp, comic FROM book_facts WHERE comic IS NOT NULL")
+        st:reset()
+        local row = st:step()
+        while row do
+            out[tostring(row[1])] = tostring(row[2])
+            row = st:step()
+        end
+        return out
+    end, nil)
+    if not map then return nil end
+    for fp, e in pairs(_memo) do
+        if e and e.ci ~= nil then map[fp] = e.ci end
+    end
+    _ci_map = map
     return map
 end
 
@@ -281,7 +340,7 @@ function M.put(fp, facts)
     -- distinction matters: writing a look must not disturb a page count, and
     -- a sidecar that changed under us clears the cached status without
     -- touching the count, which is not the sidecar's to invalidate.
-    for _, k in ipairs({ "p", "psrc", "r", "g", "b", "a", "s", "sk", "m", "hl", "hm", "rp", "rpm", "pd", "pdm" }) do
+    for _, k in ipairs({ "p", "psrc", "r", "g", "b", "a", "s", "sk", "m", "hl", "hm", "rp", "rpm", "pd", "pdm", "rtl", "ci" }) do
         local v = facts[k]
         if v ~= nil then
             if v == false then e[k] = nil else e[k] = v end
@@ -289,9 +348,10 @@ function M.put(fp, facts)
     end
     _memo[fp] = e
     _dirty[fp] = true
-    if _pd_map and facts.pd ~= nil then
-        _pd_map[fp] = e.pd ~= nil and { pd = e.pd, pdm = e.pdm } or nil
+    if _pd_map and (facts.pd ~= nil or facts.rtl ~= nil) then
+        _pd_map[fp] = (e.pd ~= nil or e.rtl ~= nil) and { pd = e.pd, pdm = e.pdm, rtl = e.rtl } or nil
     end
+    if _ci_map and facts.ci ~= nil then _ci_map[fp] = e.ci end
 end
 
 -- highlightBooks() -> { [fp] = count } for every book known to have
@@ -320,26 +380,112 @@ function M.highlightBooks()
     return out
 end
 
+-- ─── Books seen finished (lib/bookshelf_finished_ledger) ───────────────────
+-- Kept apart from book_facts on purpose: M.drop and the clear* resets are
+-- about the book's file and look, and a finished book must outlive its file.
+
+-- Read whole once a session. A failed read (a locked or broken database)
+-- leaves what this session knows in memory and tries again a minute later,
+-- rather than answering "nothing finished" for the rest of the session.
+M._now = os.time   -- tests swap it
+local function loadFinished()
+    if _fin and not (_fin_retry_at and M._now() >= _fin_retry_at) then return end
+    local rows = with(function(db)
+        local t = {}
+        local st = db:prepare("SELECT key, fp, finished_on FROM finished_books")
+        st:reset()
+        local row = st:step()
+        while row do
+            local r = { key = tostring(row[1]),
+                        fp = row[2] ~= nil and tostring(row[2]) or nil,
+                        on = row[3] ~= nil and tostring(row[3]) or nil }
+            t[r.key] = r
+            row = st:step()
+        end
+        return t
+    end, nil)
+    if not rows then
+        if not _fin then _fin, _fin_fp = {}, {} end
+        _fin_retry_at = M._now() + FIN_RETRY_S
+        return
+    end
+    -- This session's changes not written yet win over what came off disk.
+    if _fin then
+        for key, what in pairs(_fin_dirty) do
+            if what == "delete" then rows[key] = nil else rows[key] = _fin[key] end
+        end
+    end
+    _fin, _fin_fp, _fin_retry_at = rows, {}, nil
+    for key, r in pairs(rows) do
+        if r.fp then _fin_fp[r.fp] = key end
+    end
+end
+
+-- finishedRows() -> { { key, fp, on }, ... } every book recorded finished.
+function M.finishedRows()
+    loadFinished()
+    local out = {}
+    for _k, r in pairs(_fin) do out[#out + 1] = { key = r.key, fp = r.fp, on = r.on } end
+    return out
+end
+
+-- finishedRow(key) -> { key, fp, on } | nil
+function M.finishedRow(key)
+    loadFinished()
+    local r = key and _fin[key]
+    if not r then return nil end
+    return { key = r.key, fp = r.fp, on = r.on }
+end
+
+-- finishedKeyFor(fp) -> the key the book at this path is recorded under, or nil.
+function M.finishedKeyFor(fp)
+    loadFinished()
+    return fp and _fin_fp[fp] or nil
+end
+
+-- putFinished(key, fp, on) -> true when it changed anything. Goes to disk on
+-- the next flush.
+function M.putFinished(key, fp, on)
+    if type(key) ~= "string" or key == "" then return false end
+    loadFinished()
+    local r = _fin[key]
+    if r and r.fp == fp and r.on == on then return false end
+    if r and r.fp and _fin_fp[r.fp] == key then _fin_fp[r.fp] = nil end
+    _fin[key] = { key = key, fp = fp, on = on }
+    if fp then _fin_fp[fp] = key end
+    _fin_dirty[key] = true
+    return true
+end
+
+function M.dropFinished(key)
+    loadFinished()
+    local r = key and _fin[key]
+    if not r then return end
+    if r.fp and _fin_fp[r.fp] == key then _fin_fp[r.fp] = nil end
+    _fin[key] = nil
+    _fin_dirty[key] = "delete"
+end
+
 function M.drop(fp)
     if type(fp) ~= "string" or fp == "" then return end
     _memo[fp] = false
     _dirty[fp] = "delete"
     if _pd_map then _pd_map[fp] = nil end
+    if _ci_map then _ci_map[fp] = nil end
 end
 
 -- flush() -> number of rows written
 -- One transaction for the batch: the scan persists hundreds in a pass and a
 -- commit per book would be hundreds of fsyncs on a device's flash.
 function M.flush()
-    local pending = next(_dirty)
-    if pending == nil then return 0 end
+    if next(_dirty) == nil and next(_fin_dirty) == nil then return 0 end
     local written = with(function(db)
         local n = 0
         db:exec("BEGIN;")
         local ok = pcall(function()
             local ins = db:prepare(
                 "INSERT INTO book_facts (" .. SELECT_COLS .. ") "
-                .. "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                .. "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 .. "ON CONFLICT(fp) DO UPDATE SET "
                 .. "pages=excluded.pages, pages_src=excluded.pages_src, "
                 .. "r=excluded.r, g=excluded.g, b=excluded.b, "
@@ -348,8 +494,21 @@ function M.flush()
                 .. "sidecar_mtime=excluded.sidecar_mtime, "
                 .. "highlights=excluded.highlights, highlights_mtime=excluded.highlights_mtime, "
                 .. "rprog=excluded.rprog, rprog_mtime=excluded.rprog_mtime, "
-                .. "pubdate=excluded.pubdate, pubdate_mtime=excluded.pubdate_mtime")
+                .. "pubdate=excluded.pubdate, pubdate_mtime=excluded.pubdate_mtime, "
+                .. "rtl=excluded.rtl, comic=excluded.comic")
             local del = db:prepare("DELETE FROM book_facts WHERE fp=?")
+            local fin_put = db:prepare(
+                "INSERT INTO finished_books (key, fp, finished_on) VALUES (?,?,?) "
+                .. "ON CONFLICT(key) DO UPDATE SET fp=excluded.fp, finished_on=excluded.finished_on")
+            local fin_del = db:prepare("DELETE FROM finished_books WHERE key=?")
+            for key, what in pairs(_fin_dirty) do
+                local r = _fin and _fin[key]
+                if what == "delete" or not r then
+                    fin_del:reset():bind(key):step()
+                else
+                    fin_put:reset():bind(key, r.fp, r.on):step()
+                end
+            end
             for fp, what in pairs(_dirty) do
                 if what == "delete" then
                     del:reset():bind(fp):step()
@@ -358,7 +517,7 @@ function M.flush()
                     if type(e) == "table" then
                         ins:reset():bind(fp, e.p, e.psrc, e.r, e.g, e.b, e.a,
                                          e.s, e.sk and 1 or nil, e.m, e.hl, e.hm,
-                                         e.rp, e.rpm, e.pd, e.pdm):step()
+                                         e.rp, e.rpm, e.pd, e.pdm, e.rtl, e.ci):step()
                         n = n + 1
                     end
                 end
@@ -372,6 +531,7 @@ function M.flush()
     -- keep retrying the same rows on every subsequent flush. The memo still
     -- answers for the session.
     _dirty = {}
+    _fin_dirty = {}
     return written
 end
 

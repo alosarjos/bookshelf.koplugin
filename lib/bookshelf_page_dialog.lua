@@ -257,7 +257,8 @@ end
 
 function PageDialog:onCloseWidget()
     local d = self.frame.dimen
-    UIManager:setDirty(nil, function() return "ui", d end)
+    -- Ghostbusters (Anti-ghosting): a flash of just where it was.
+    require("lib/bookshelf_anti_ghost").dirty(nil, "ui", d, UIManager)
 end
 
 function PageDialog.show(o)
