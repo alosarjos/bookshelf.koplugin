@@ -35,7 +35,7 @@ def("isFirstInSeries", "isFirstInSeries%(src%)", "src")
 def("isUnread", "isUnread%(src%)", "src")
 def("isUnreadStandalone", "isUnreadStandalone%(src%)", "src")
 def("markSeriesHeads", "markSeriesHeads%(f, src, st%)", "f, src, st")
-def("_flattenItems", "_flattenItems%(items%)", "items")
+def("_flattenItems", "_flattenItems%(items, stacked%)", "items, stacked")
 def("poseKey", "poseKey%(src%)", "src")
 def("facesOut", "facesOut%(face_spec, f, src, fav, face_recent%)", "face_spec, f, src, fav, face_recent")
 def("faceOutPaths", "faceOutPaths%(items, opts%)", "items, opts")
@@ -141,7 +141,8 @@ t.test("a face-out's cover: height from the row, width true to the book's shape"
 end)
 
 t.test("the plan sizes its face-outs with it", function()
-    assert(body("plan%(items, opts%)"):find("face_h, w = SpineShelf.faceOutCover(budget, aspect, height_aspect)", 1, true),
+    -- own_budget: the row's height, scaled by the book's Size from Arrange.
+    assert(body("plan%(items, opts%)"):find("face_h, w = SpineShelf.faceOutCover(own_budget, aspect, height_aspect)", 1, true),
         "plan() sizes face-out covers on its own again")
 end)
 

@@ -54,6 +54,9 @@ package.loaded["lib/bookshelf_opds_source"] = {
 }
 
 local Editor = dofile("lib/bookshelf_chip_editor.lua")
+-- Arrange's hand-set looks, by shelf id (lib/bookshelf_shelf_looks).
+local looks = {}
+dofile("tests/_fake_shelf_looks.lua")(function(id) return looks[id] end)
 local D = assert(Editor._test, "chip_editor did not expose _test internals")
 
 local helpers = dofile("tests/_helpers.lua")
@@ -684,7 +687,8 @@ t.test("arrange card: names what it does, then how many books are set by hand", 
     eq(card.icon, "\u{E740}", "not Arrange's own arrow, as on the Sort card")
     ctl.moves = function() return true end
     eq(Editor._arrangeCard({}, ctl).value, "Move, face out or lay flat", "a collection's shelf moves its books too")
-    card = Editor._arrangeCard({ spine_poses = { ["/a"] = "out", ["/b"] = "flat", ["/c"] = "bogus" } }, ctl)
+    looks.p1 = { spine_poses = { ["/a"] = "out", ["/b"] = "flat", ["/c"] = "bogus" } }
+    card = Editor._arrangeCard({ id = "p1" }, ctl)
     eq(card.value, "2 set by hand"); eq(card.on, true)
 end)
 
@@ -707,21 +711,23 @@ end)
 
 t.test("arrange card: the cross resets the books set by hand, after asking", function()
     local changed = 0
-    local draft = { spine_poses = { ["/a"] = "spine" } }
+    looks.p2 = { spine_poses = { ["/a"] = "spine" } }
+    local draft = { id = "p2" }
     withUI(function(shown)
         Editor._arrangeCard(draft, nil, function() changed = changed + 1 end).on_clear()
         assert(shown[1] and shown[1].ok_callback, "reset without asking")
         eq(shown[1].text, "Reset every book set by hand to this shelf's Face out?")
         eq(shown[1].ok_text, "Reset")
-        eq(draft.spine_poses["/a"], "spine", "reset before the answer")
+        eq(looks.p2.spine_poses["/a"], "spine", "reset before the answer")
         shown[1].ok_callback()
     end)
-    eq(draft.spine_poses, nil)
+    eq(looks.p2.spine_poses, nil)
     eq(changed, 1, "the reset was not saved")
 end)
 
 t.test("arrange card: away from the shelf on screen, only its count and cross, or none at all", function()
-    local card = Editor._arrangeCard({ spine_poses = { ["/a"] = "out" } }, nil)
+    looks.p3 = { spine_poses = { ["/a"] = "out" } }
+    local card = Editor._arrangeCard({ id = "p3" }, nil)
     eq(card.value, "1 set by hand"); eq(card.callback, nil, "a tap that opens nothing")
     assert(card.on_clear, "old looks can't be cleared")
     eq(Editor._arrangeCard({}, nil), nil, "a card that does nothing")
@@ -822,10 +828,27 @@ local function openStyle(draft, chrome, section)
     Editor._host = nil
     local p = {}
     function p.blocks() return spec.page().blocks end
-    function p.find(label)
-        for _i, b in ipairs(p.blocks()) do
+    local function findIn(blocks, label)
+        for _i, b in ipairs(blocks) do
             if b.label == label or b.text == label then return b end
         end
+    end
+    -- The Book looks page (a spine shelf's book rows), opened from its row.
+    function p.looksBlocks()
+        local row = findIn(p.blocks(), "Book looks")
+        if not row then return nil end
+        local sub
+        Editor._host = { push = function(sp) sub = sp; return { refresh = function() end } end }
+        row.callback()
+        Editor._host = nil
+        return sub and sub.page().blocks
+    end
+    -- On the page, or else on its Book looks page.
+    function p.find(label)
+        local b = findIn(p.blocks(), label)
+        if b then return b end
+        local looks = p.looksBlocks()
+        return looks and findIn(looks, label) or nil
     end
     function p.changes() return changes end
     return p
@@ -854,9 +877,25 @@ t.test("View mode: Face out and Arrange books side by side, label over value", f
     eq(indexOf(p.blocks(), "Arrange books"), nil, "a card that does nothing")
 end)
 
+t.test("View mode: Rows, then Face out and Arrange books, then Book looks", function()
+    local ctl = { open = function() return true end, moves = function() return false end }
+    local blocks = openStyle({ view_mode = "spines" }, { arrange = ctl }, "Spines").blocks()
+    local r = indexOf(blocks, "Rows")
+    local f = indexOf(blocks, "Face out")
+    local a = indexOf(blocks, "Arrange books")
+    local l = indexOf(blocks, "Book looks")
+    assert(r and f and a and l, "a row is missing")
+    assert(r < f, "Rows is not above Face out")
+    eq(l, a + 1, "Book looks is not right under Arrange books")
+    -- Without the Arrange card, Book looks follows Face out.
+    blocks = openStyle({ view_mode = "spines" }, nil, "Spines").blocks()
+    eq(indexOf(blocks, "Book looks"), indexOf(blocks, "Face out") + 1)
+end)
+
 t.test("View mode: Face out leaves the books set by hand to the card beside it", function()
     local ctl = { open = function() return true end, moves = function() return false end }
-    local draft = { view_mode = "spines", spine_face_out = "favorites", spine_poses = { ["/a"] = "out" } }
+    looks.p4 = { spine_poses = { ["/a"] = "out" } }
+    local draft = { id = "p4", view_mode = "spines", spine_face_out = "favorites" }
     local p = openStyle(draft, { arrange = ctl }, "Spines")
     eq(select(2, indexOf(p.blocks(), "Face out")).value, "Favorites", "By hand said twice")
     eq(select(2, indexOf(p.blocks(), "Arrange books")).value, "1 set by hand")
@@ -866,7 +905,8 @@ end)
 
 t.test("View mode: a 6.7.0 Choose for each book shelf's turned books are counted and reset there", function()
     local ctl = { open = function() return true end, moves = function() return false end }
-    local draft = { view_mode = "spines", spine_face_out = { chosen = true,
+    looks.p5 = {}
+    local draft = { id = "p5", view_mode = "spines", spine_face_out = { chosen = true,
         spine = { ["/a"] = true, ["/b"] = true }, flat = { ["/c"] = true } } }
     local p = openStyle(draft, { arrange = ctl }, "Spines")
     local _j, ar = indexOf(p.blocks(), "Arrange books")
@@ -875,7 +915,7 @@ t.test("View mode: a 6.7.0 Choose for each book shelf's turned books are counted
     withUI(function(shown)
         ar.on_clear(); shown[1].ok_callback()
     end)
-    eq(draft.spine_poses, nil)
+    eq(looks.p5.spine_poses, nil)
     local ShelfPoses = dofile("lib/bookshelf_shelf_poses.lua")
     eq(ShelfPoses.posesOf(draft), nil, "the old sets survived the reset")
 end)
@@ -947,21 +987,7 @@ t.test("shelf style: series boxes can be Spines, stored as its own value", funct
     eq(draft.series_boxes, true)
 end)
 
--- Lay flat boxes are off for now (lib/bookshelf_series_boxes FLAT_BOXES):
--- not offered, and a shelf already set to it shows as Cover.
-t.test("editor_hides_lay_flat_while_off", function()
-    local draft = { view_mode = "spines", series_boxes = "flat" }
-    local row = openStyle(draft, nil, "Spines").find("Series boxes")
-    for _i, it in ipairs(row.items) do
-        assert(it.key ~= "flat", "Lay flat offered while off")
-    end
-    eq(row.active, "cover")
-end)
-
 t.test("editor_offers_lay_flat", function()
-    local Boxes = require("lib/bookshelf_series_boxes")
-    local was = Boxes.FLAT_BOXES
-    Boxes.FLAT_BOXES = true
     local draft = { view_mode = "spines" }
     local p = openStyle(draft, nil, "Spines")
     local row = p.find("Series boxes")
@@ -973,7 +999,6 @@ t.test("editor_offers_lay_flat", function()
     eq(openStyle(draft, nil, "Spines").find("Series boxes").active, "flat")
     p.find("Series boxes").on_pick("spines")
     eq(draft.series_boxes, "spines")
-    Boxes.FLAT_BOXES = was
 end)
 
 t.test("shelf style: Book sizes stores only Equal height and Same", function()
@@ -1005,8 +1030,8 @@ local function realTwistFor() return helpers.realSpineShelfFn("twistFor") end
 t.test("shelf style: Untidy shelf is a bar right after Book sizes, reading Off", function()
     local draft = { view_mode = "spines" }
     local p = openStyle(draft, nil, "Spines")
-    local i = indexOf(p.blocks(), "Book sizes")
-    local j, row = indexOf(p.blocks(), "Untidy shelf")
+    local i = indexOf(p.looksBlocks(), "Book sizes")
+    local j, row = indexOf(p.looksBlocks(), "Untidy shelf")
     assert(i and j, "Book sizes or Untidy shelf is missing")
     eq(j, i + 1, "Untidy shelf is not right after Book sizes")
     eq(row.type, "segmented")
@@ -1086,6 +1111,58 @@ t.test("shelf style: Author on spine can be turned off and back on (#439)", func
     eq(draft.spine_show_author, false)
     p.find("Author on spine").on_pick(true)
     eq(draft.spine_show_author, nil)
+end)
+
+-- Book looks: the books' own rows on a page of their own, so the Spines page
+-- keeps the shelf's choices (maintainer: it had grown crowded).
+t.test("Book looks: the book rows moved off the Spines page onto their own", function()
+    local p = openStyle({ view_mode = "spines" }, nil, "Spines")
+    local main = {}
+    for _i, b in ipairs(p.blocks()) do if b.label then main[b.label] = true end end
+    assert(main["Book looks"], "no Book looks row")
+    for _i, l in ipairs({ "Thickness", "Book sizes", "Untidy shelf", "Book binding",
+                          "Spine colors", "Author on spine" }) do
+        assert(not main[l], l .. " is still on the Spines page")
+        assert(p.find(l), l .. " is not on the Book looks page")
+    end
+    for _i, l in ipairs({ "Face out", "Rows", "Series boxes", "Ornaments" }) do
+        assert(main[l], l .. " left the Spines page")
+    end
+end)
+
+t.test("Spine colors: Cover stores nothing, the others their mode", function()
+    local draft = { view_mode = "spines" }
+    local p = openStyle(draft, nil, "Spines")
+    local row = p.find("Spine colors")
+    eq(row.active, "cover")
+    local keys = {}
+    for i, it in ipairs(row.items) do keys[i] = it.key end
+    eq(table.concat(keys, " "), "cover rainbow ombre random one")
+    for _i, k in ipairs({ "rainbow", "ombre", "random", "one" }) do
+        p.find("Spine colors").on_pick(k)
+        eq(draft.spine_colors, k)
+        eq(openStyle(draft, nil, "Spines").find("Spine colors").active, k)
+    end
+    p.find("Spine colors").on_pick("cover")
+    eq(draft.spine_colors, nil, "the default is stored as absence")
+end)
+
+t.test("Spine colors: a Color row for Ombre and One color only", function()
+    for mode, want in pairs({ cover = false, rainbow = false, random = false, ombre = true, one = true }) do
+        local draft = { view_mode = "spines", spine_colors = mode ~= "cover" and mode or nil }
+        local row = openStyle(draft, nil, "Spines").find("Color")
+        eq(row ~= nil, want, mode)
+    end
+    local row = openStyle({ view_mode = "spines", spine_colors = "one", spine_color_hex = "#112233" },
+        nil, "Spines").find("Color")
+    eq(row.value, "#112233")
+end)
+
+t.test("Spine colors: the summaries name a mode other than Cover", function()
+    local p = openStyle({ view_mode = "spines", spine_colors = "rainbow" }, nil, "Spines")
+    assert(p.find("Book looks").value:find("rainbow spines", 1, true), p.find("Book looks").value)
+    p = openStyle({ view_mode = "spines" }, nil, "Spines")
+    assert(not p.find("Book looks").value:find("spine", 1, true), p.find("Book looks").value)
 end)
 
 t.test("shelf style: ornaments step through four stops", function()
